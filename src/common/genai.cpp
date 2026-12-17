@@ -3,30 +3,103 @@
 #include <QDebug>
 #include <QUrl>
 
+namespace {
+const int kDefaultRequestTimeoutMs = 60000;
+const int kMaxHistoryEntries = 24;
+}
+
 GenAICopilot::GenAICopilot(QObject *parent)
     : QObject(parent),
-      m_backend(BACKEND_BUILTIN),
-      m_endpoint("http://localhost:11434/api/generate"),
-      m_model("llama3.2"),
+      m_backend(BACKEND_GEMINI),
+      m_endpoint(defaultEndpointFor(BACKEND_GEMINI)),
+      m_model(defaultModelFor(BACKEND_GEMINI)),
       m_apiKey(""),
-      m_isTestingConnection(false)
+      m_agentMode(true),
+      m_approvalPolicy(APPROVAL_CONFIRM_WRITE),
+      m_maxAgentSteps(8),
+      m_activeReply(nullptr),
+      m_isTestingConnection(false),
+      m_agentRunning(false),
+      m_aborted(false),
+      m_currentStep(0),
+      m_callCounter(0)
 {
     m_netManager = new QNetworkAccessManager(this);
     connect(m_netManager, &QNetworkAccessManager::finished, this, &GenAICopilot::onNetworkReply);
+
+    m_requestTimer = new QTimer(this);
+    m_requestTimer->setSingleShot(true);
+    connect(m_requestTimer, &QTimer::timeout, this, &GenAICopilot::onRequestTimeout);
 }
 
 GenAICopilot::~GenAICopilot()
 {
+    stopAgent();
+}
+
+QString GenAICopilot::defaultEndpointFor(BackendType backend)
+{
+    switch (backend) {
+    case BACKEND_OLLAMA:
+        return "http://localhost:11434/api/generate";
+    case BACKEND_OPENAI:
+        return "https://api.openai.com/v1/chat/completions";
+    case BACKEND_GEMINI:
+        return "https://generativelanguage.googleapis.com/v1beta";
+    case BACKEND_BUILTIN:
+    default:
+        return "";
+    }
+}
+
+QString GenAICopilot::defaultModelFor(BackendType backend)
+{
+    switch (backend) {
+    case BACKEND_OLLAMA:
+        return "llama3.2";
+    case BACKEND_OPENAI:
+        return "gpt-4o-mini";
+    case BACKEND_GEMINI:
+        return "gemini-2.5-flash";
+    case BACKEND_BUILTIN:
+    default:
+        return "builtin-rfid-expert";
+    }
+}
+
+QString GenAICopilot::resolvedApiKey() const
+{
+    QString key = m_apiKey.trimmed();
+    if (!key.isEmpty()) {
+        return key;
+    }
+    if (m_backend == BACKEND_GEMINI) {
+        return QString::fromUtf8(qgetenv("GEMINI_API_KEY")).trimmed();
+    }
+    return QString();
+}
+
+void GenAICopilot::setMaxAgentSteps(int steps)
+{
+    if (steps < 1) steps = 1;
+    if (steps > 25) steps = 25;
+    m_maxAgentSteps = steps;
 }
 
 void GenAICopilot::loadSettings(QSettings *settings)
 {
     if (!settings) return;
     settings->beginGroup("GenAI");
-    m_backend = static_cast<BackendType>(settings->value("backend", static_cast<int>(BACKEND_BUILTIN)).toInt());
-    m_endpoint = settings->value("endpoint", "http://localhost:11434/api/generate").toString();
-    m_model = settings->value("model", "llama3.2").toString();
+    int defaultBackend = QString::fromUtf8(qgetenv("GEMINI_API_KEY")).trimmed().isEmpty()
+        ? static_cast<int>(BACKEND_BUILTIN)
+        : static_cast<int>(BACKEND_GEMINI);
+    m_backend = static_cast<BackendType>(settings->value("backend", defaultBackend).toInt());
+    m_endpoint = settings->value("endpoint", defaultEndpointFor(m_backend)).toString();
+    m_model = settings->value("model", defaultModelFor(m_backend)).toString();
     m_apiKey = settings->value("apiKey", "").toString();
+    m_agentMode = settings->value("agentMode", true).toBool();
+    m_approvalPolicy = static_cast<ApprovalPolicy>(settings->value("approvalPolicy", static_cast<int>(APPROVAL_CONFIRM_WRITE)).toInt());
+    setMaxAgentSteps(settings->value("maxAgentSteps", 8).toInt());
     settings->endGroup();
 }
 
@@ -38,57 +111,525 @@ void GenAICopilot::saveSettings(QSettings *settings)
     settings->setValue("endpoint", m_endpoint);
     settings->setValue("model", m_model);
     settings->setValue("apiKey", m_apiKey);
+    settings->setValue("agentMode", m_agentMode);
+    settings->setValue("approvalPolicy", static_cast<int>(m_approvalPolicy));
+    settings->setValue("maxAgentSteps", m_maxAgentSteps);
     settings->endGroup();
+}
+
+bool GenAICopilot::isWriteOrRiskyCommand(const QString &command)
+{
+    QString cmd = command.trimmed().toLower();
+    if (cmd.isEmpty()) return true;
+
+    // Reject shell chaining / redirection or script execution from auto-run
+    if (cmd.contains(';') || cmd.contains("&&") || cmd.contains("||") ||
+        cmd.contains('|') || cmd.contains('`') || cmd.contains("$(")) {
+        return true;
+    }
+
+    // Help commands are always safe read-only
+    if (cmd == "help" || cmd.endsWith(" -h") || cmd.endsWith(" --help") || cmd.endsWith(" help")) {
+        return false;
+    }
+
+    // Explicit risky / write / attack / state-changing keywords
+    static const QStringList riskyKeywords = {
+        "write", "wrbl", "clone", "wipe", "cwipe", "csetuid", "csetblk", "cload",
+        "restore", "lock", "sim", "autopwn", "chk", "fchk", "nested", "hardnested",
+        "darkside", "brute", "flash", "reset", "tearoff", "elock", "eclr", "eload",
+        "ewrite", "script", "system", "exec", "shell", "remove", "rm ", "del ",
+        "set", "config", "modify", "format", "init", "auth", "decrypt", "crack",
+        "attack", "emul", "spoof", "fuzz", "tx", "raw -", "apdu"
+    };
+    for (const QString &kw : riskyKeywords) {
+        if (cmd.contains(kw)) {
+            return true;
+        }
+    }
+
+    // Safe read-only diagnostic command allowlist
+    static const QStringList safeExactOrPrefixes = {
+        "hw status", "hw version", "hw tune", "hw ping", "hw dbg", "hw readmem",
+        "hf search", "lf search", "auto",
+        "hf 14a info", "hf 14a reader", "hf 14a list",
+        "hf 14b info", "hf 14b reader", "hf 14b list",
+        "hf 15 info", "hf 15 reader", "hf 15 list",
+        "hf iclass info", "hf iclass reader", "hf iclass list",
+        "hf felica info", "hf felica reader", "hf felica list",
+        "hf legic info",
+        "hf mf info", "hf mf mad", "hf mf ndefread", "hf mf view", "hf mf list",
+        "hf mfu info", "hf mfu ndefread", "hf mfu list",
+        "hf emv scan", "hf emv search", "hf emv reader", "hf emv pse",
+        "lf em 410x reader", "lf em 410x info",
+        "lf hid reader", "lf indala reader", "lf awid reader", "lf io reader",
+        "lf t55xx detect", "lf t55xx info",
+        "lf read",
+        "data plot", "data samples", "data info", "data print", "data hex2bin",
+        "prefs show", "mem info", "rem "
+    };
+
+    for (const QString &safe : safeExactOrPrefixes) {
+        if (cmd == safe || cmd.startsWith(safe + " ")) {
+            return false;
+        }
+    }
+
+    // Unknown commands default to requiring confirmation
+    return true;
+}
+
+bool GenAICopilot::shouldRequireApproval(const QString &toolName, const QJsonObject &args) const
+{
+    if (toolName != "run_pm3_command") {
+        // Inspection / navigation tools are non-destructive
+        return false;
+    }
+
+    if (m_approvalPolicy == APPROVAL_AUTO_ALL) {
+        return false;
+    }
+    if (m_approvalPolicy == APPROVAL_CONFIRM_ALL) {
+        return true;
+    }
+
+    // APPROVAL_CONFIRM_WRITE
+    QString cmd = args["command"].toString();
+    return isWriteOrRiskyCommand(cmd);
+}
+
+void GenAICopilot::setAgentRunning(bool running)
+{
+    if (m_agentRunning != running) {
+        m_agentRunning = running;
+        emit agentStateChanged(running);
+    }
+}
+
+void GenAICopilot::clearHistory()
+{
+    m_geminiHistory = QJsonArray();
+    m_openaiHistory = QJsonArray();
+    emit agentLog(tr("[🤖 Gemini Agent] Conversation history cleared."));
+}
+
+void GenAICopilot::stopAgent()
+{
+    bool wasRunning = m_agentRunning || (m_activeReply != nullptr) || !m_pendingToolCalls.isEmpty();
+    m_aborted = true;
+    m_requestTimer->stop();
+    m_pendingToolCalls.clear();
+    m_collectedToolResults.clear();
+
+    if (m_activeReply) {
+        QNetworkReply *reply = m_activeReply;
+        m_activeReply = nullptr;
+        reply->abort();
+    }
+
+    // Clean up any dangling model functionCall turn in Gemini history so future turns remain valid
+    while (!m_geminiHistory.isEmpty()) {
+        QJsonObject last = m_geminiHistory.last().toObject();
+        bool hasFunctionCall = false;
+        if (last["role"].toString() == "model") {
+            QJsonArray parts = last["parts"].toArray();
+            for (const QJsonValue &pv : parts) {
+                if (pv.toObject().contains("functionCall")) {
+                    hasFunctionCall = true;
+                    break;
+                }
+            }
+        }
+        if (hasFunctionCall) {
+            m_geminiHistory.removeLast();
+        } else {
+            break;
+        }
+    }
+
+    // Clean up any dangling OpenAI assistant tool_calls turn
+    while (!m_openaiHistory.isEmpty()) {
+        QJsonObject last = m_openaiHistory.last().toObject();
+        if (last["role"].toString() == "assistant" && last.contains("tool_calls")) {
+            m_openaiHistory.removeLast();
+        } else {
+            break;
+        }
+    }
+
+    setAgentRunning(false);
+    if (wasRunning) {
+        emit agentLog(tr("[🤖 Gemini Agent] Stopped by user."));
+        emit thinking(tr("Agent stopped"));
+    }
 }
 
 void GenAICopilot::ask(const QString &userQuery, const QString &terminalContext)
 {
+    if (m_agentRunning) {
+        stopAgent();
+    }
+
     m_isTestingConnection = false;
+    m_aborted = false;
+    m_currentStep = 0;
+    m_pendingToolCalls.clear();
+    m_collectedToolResults.clear();
     m_pendingQuery = userQuery;
     m_pendingContext = terminalContext;
 
-    emit thinking(tr("GenAI Copilot is analyzing query..."));
-
-    if (m_backend == BACKEND_OLLAMA) {
-        sendOllamaRequest(userQuery, terminalContext);
-    } else if (m_backend == BACKEND_OPENAI) {
-        sendOpenAIRequest(userQuery, terminalContext);
-    } else {
+    if (m_backend == BACKEND_BUILTIN) {
+        emit thinking(tr("Built-in RFID Expert analyzing query..."));
         QStringList cmds;
         QString answer = solveWithBuiltinEngine(userQuery, terminalContext, cmds);
         emit responseReady(answer, cmds);
+        return;
+    }
+
+    if (m_backend == BACKEND_OLLAMA) {
+        setAgentRunning(true);
+        emit thinking(tr("Ollama is analyzing query..."));
+        sendOllamaRequest(userQuery, terminalContext);
+        return;
+    }
+
+    if (m_backend == BACKEND_GEMINI) {
+        if (resolvedApiKey().isEmpty()) {
+            QStringList cmds;
+            QString fallbackAnswer = solveWithBuiltinEngine(userQuery, terminalContext, cmds);
+            QString msg = tr("[⚠️ Gemini API key not configured. Set it in Settings → GenAI Copilot Configuration or export GEMINI_API_KEY. Falling back to Built-in RFID Expert.]\n\n%1")
+                .arg(fallbackAnswer);
+            emit responseReady(msg, cmds);
+            return;
+        }
+
+        setAgentRunning(true);
+        QString userText = userQuery;
+        if (!terminalContext.trimmed().isEmpty()) {
+            userText = QString("Recent Proxmark3 Console Output (tail):\n```\n%1\n```\n\nUser Request:\n%2")
+                .arg(terminalContext.right(2000), userQuery);
+        }
+
+        QJsonObject userTurn;
+        userTurn["role"] = "user";
+        QJsonArray parts;
+        QJsonObject textPart;
+        textPart["text"] = userText;
+        parts.append(textPart);
+        userTurn["parts"] = parts;
+        m_geminiHistory.append(userTurn);
+        trimHistories();
+
+        emit thinking(m_agentMode
+            ? tr("Gemini Agent thinking (step 1/%1)...").arg(m_maxAgentSteps)
+            : tr("Gemini is analyzing query..."));
+        sendGeminiRequest(m_agentMode);
+        return;
+    }
+
+    if (m_backend == BACKEND_OPENAI) {
+        setAgentRunning(true);
+        QString userText = userQuery;
+        if (!terminalContext.trimmed().isEmpty()) {
+            userText = QString("Recent Terminal Context:\n%1\n\nUser Question:\n%2")
+                .arg(terminalContext.right(1500), userQuery);
+        }
+        QJsonObject userMsg;
+        userMsg["role"] = "user";
+        userMsg["content"] = userText;
+        m_openaiHistory.append(userMsg);
+        trimHistories();
+
+        emit thinking(m_agentMode
+            ? tr("Agent thinking (step 1/%1)...").arg(m_maxAgentSteps)
+            : tr("GenAI Copilot is analyzing query..."));
+        sendOpenAIRequest(m_agentMode);
+        return;
     }
 }
 
 void GenAICopilot::explainOutput(const QString &terminalContext)
 {
-    QString query = tr("Explain the latest Proxmark3 terminal output, detect card vulnerabilities, and recommend the best next commands.");
+    QString query = m_agentMode && (m_backend == BACKEND_GEMINI || m_backend == BACKEND_OPENAI)
+        ? tr("Analyze the latest Proxmark3 terminal output, identify the tag/card type and any vulnerabilities, run safe read-only diagnostic commands if additional info is needed, and recommend the best next steps.")
+        : tr("Explain the latest Proxmark3 terminal output, detect card vulnerabilities, and recommend the best next commands.");
     ask(query, terminalContext);
+}
+
+QUrl GenAICopilot::buildGeminiUrl() const
+{
+    QString model = m_model.trimmed().isEmpty() ? defaultModelFor(BACKEND_GEMINI) : m_model.trimmed();
+    QString base = m_endpoint.trimmed().isEmpty() ? defaultEndpointFor(BACKEND_GEMINI) : m_endpoint.trimmed();
+
+    if (base.contains(":generateContent")) {
+        base.replace("{model}", model);
+        return QUrl(base);
+    }
+
+    while (base.endsWith('/')) {
+        base.chop(1);
+    }
+
+    if (base.endsWith("/models")) {
+        return QUrl(QString("%1/%2:generateContent").arg(base, model));
+    }
+    return QUrl(QString("%1/models/%2:generateContent").arg(base, model));
+}
+
+QString GenAICopilot::buildAgentSystemPrompt() const
+{
+    if (!m_agentMode) {
+        return "You are an elite Proxmark3 and RFID/NFC/EMV security copilot inside Proxmark3GUI. "
+               "Answer concisely and accurately. Format actionable Proxmark3 commands on lines starting with 'pm3> <command>'.";
+    }
+
+    return "You are an autonomous agentic Proxmark3 & RFID/NFC/EMV security researcher embedded inside Proxmark3GUI.\n"
+           "You have direct tool access to the Proxmark3 hardware client and GUI:\n"
+           "- `get_pm3_status`: Check whether Proxmark3 is connected, active client firmware (Official vs Iceman/RRG), and serial ports.\n"
+           "- `run_pm3_command`: Execute a Proxmark3 CLI command and observe its real terminal output.\n"
+           "- `get_console_output`: Read recent console logs if you need more context.\n"
+           "- `switch_gui_tab`: Navigate the user to a relevant Proxmark3GUI tab (EMV Smartcard, Mifare, LF, T55xx, Hardware, Settings).\n"
+           "- `list_workspace_files`: List dump/key/trace files in the PM3 working directory.\n"
+           "- `read_dump_file_info`: Inspect a dump/key/trace file's metadata and hex/text preview.\n\n"
+           "Agentic Operating Rules:\n"
+           "1. Plan and act iteratively: when the user asks you to scan, identify, diagnose, tune, inspect, or perform a workflow, "
+           "proactively invoke tools (e.g. `get_pm3_status`, `run_pm3_command` with `hf search`, `lf search`, `hw tune`, `hf emv scan`, `lf t55xx detect`) "
+           "and inspect real output before choosing the next step.\n"
+           "2. Never fabricate or hallucinate Proxmark3 output. Only report card UIDs, SAK, ATQA, voltages, PANs, or keys actually observed from tool results or console context.\n"
+           "3. Prefer safe read-only discovery commands first. Write/clone/wipe/attack commands may prompt the user for confirmation; always provide a clear `reason`.\n"
+           "4. If Proxmark3 is disconnected or the user declines a command, gracefully stop trying hardware commands and provide clear instructions with `pm3> <command>` lines.\n"
+           "5. Keep your final response concise, structured, and actionable. Format any follow-up manual commands on lines starting with `pm3> <command>`.";
+}
+
+QJsonArray GenAICopilot::buildGeminiToolDeclarations() const
+{
+    QJsonArray decls;
+
+    // 1. run_pm3_command
+    {
+        QJsonObject fn;
+        fn["name"] = "run_pm3_command";
+        fn["description"] = "Execute a Proxmark3 client command (such as 'hf search', 'lf search', 'hw tune', 'hw status', 'hf 14a info', 'hf mf info', 'hf emv scan', 'lf t55xx detect', etc.) and capture its console output.";
+
+        QJsonObject params;
+        params["type"] = "OBJECT";
+        QJsonObject props;
+
+        QJsonObject pCmd;
+        pCmd["type"] = "STRING";
+        pCmd["description"] = "Exact Proxmark3 CLI command to run (without 'pm3>' prefix).";
+        props["command"] = pCmd;
+
+        QJsonObject pTimeout;
+        pTimeout["type"] = "INTEGER";
+        pTimeout["description"] = "Optional output quiet-period timeout in milliseconds (default 4000, max 30000).";
+        props["timeout_ms"] = pTimeout;
+
+        QJsonObject pReason;
+        pReason["type"] = "STRING";
+        pReason["description"] = "Short human-readable explanation of why this command is being run.";
+        props["reason"] = pReason;
+
+        params["properties"] = props;
+        QJsonArray req;
+        req.append("command");
+        params["required"] = req;
+
+        fn["parameters"] = params;
+        decls.append(fn);
+    }
+
+    // 2. get_pm3_status
+    {
+        QJsonObject fn;
+        fn["name"] = "get_pm3_status";
+        fn["description"] = "Check Proxmark3 connection state, client flavor (Iceman/RRG vs Official), working directory, active GUI tab, and available serial ports.";
+
+        QJsonObject params;
+        params["type"] = "OBJECT";
+        params["properties"] = QJsonObject();
+        fn["parameters"] = params;
+        decls.append(fn);
+    }
+
+    // 3. get_console_output
+    {
+        QJsonObject fn;
+        fn["name"] = "get_console_output";
+        fn["description"] = "Read the latest Proxmark3 console log output.";
+
+        QJsonObject params;
+        params["type"] = "OBJECT";
+        QJsonObject props;
+        QJsonObject pMax;
+        pMax["type"] = "INTEGER";
+        pMax["description"] = "Maximum trailing characters to read (default 3000, max 12000).";
+        props["max_chars"] = pMax;
+        params["properties"] = props;
+        fn["parameters"] = params;
+        decls.append(fn);
+    }
+
+    // 4. switch_gui_tab
+    {
+        QJsonObject fn;
+        fn["name"] = "switch_gui_tab";
+        fn["description"] = "Switch the active tab in Proxmark3GUI (e.g. 'EMV Smartcard', 'Mifare', 'LF', 'T55xx', 'Hardware', 'Settings').";
+
+        QJsonObject params;
+        params["type"] = "OBJECT";
+        QJsonObject props;
+        QJsonObject pTab;
+        pTab["type"] = "STRING";
+        pTab["description"] = "Name or partial name of the tab to activate.";
+        props["tab_name"] = pTab;
+        params["properties"] = props;
+        QJsonArray req;
+        req.append("tab_name");
+        params["required"] = req;
+        fn["parameters"] = params;
+        decls.append(fn);
+    }
+
+    // 5. list_workspace_files
+    {
+        QJsonObject fn;
+        fn["name"] = "list_workspace_files";
+        fn["description"] = "List files (dumps, keys, traces, json, bin, eml) in the Proxmark3 client working directory.";
+
+        QJsonObject params;
+        params["type"] = "OBJECT";
+        QJsonObject props;
+        QJsonObject pPat;
+        pPat["type"] = "STRING";
+        pPat["description"] = "Optional wildcard filter like '*.bin', '*.json', '*.dic', or '*'.";
+        props["pattern"] = pPat;
+        params["properties"] = props;
+        fn["parameters"] = params;
+        decls.append(fn);
+    }
+
+    // 6. read_dump_file_info
+    {
+        QJsonObject fn;
+        fn["name"] = "read_dump_file_info";
+        fn["description"] = "Inspect a dump, key, or trace file in the Proxmark3 working directory (size, format, and safe text or hex preview up to 4KB).";
+
+        QJsonObject params;
+        params["type"] = "OBJECT";
+        QJsonObject props;
+        QJsonObject pFile;
+        pFile["type"] = "STRING";
+        pFile["description"] = "Relative filename inside the Proxmark3 working directory.";
+        props["filename"] = pFile;
+        params["properties"] = props;
+        QJsonArray req;
+        req.append("filename");
+        params["required"] = req;
+        fn["parameters"] = params;
+        decls.append(fn);
+    }
+
+    QJsonObject toolWrapper;
+    toolWrapper["functionDeclarations"] = decls;
+    QJsonArray tools;
+    tools.append(toolWrapper);
+    return tools;
+}
+
+QJsonArray GenAICopilot::buildOpenAIToolDeclarations() const
+{
+    QJsonArray geminiTools = buildGeminiToolDeclarations();
+    QJsonArray decls = geminiTools[0].toObject()["functionDeclarations"].toArray();
+    QJsonArray openaiTools;
+
+    for (const QJsonValue &val : decls) {
+        QJsonObject decl = val.toObject();
+        QJsonObject params = decl["parameters"].toObject();
+        params["type"] = "object";
+        QJsonObject props = params["properties"].toObject();
+        for (const QString &k : props.keys()) {
+            QJsonObject p = props[k].toObject();
+            p["type"] = p["type"].toString().toLower();
+            props[k] = p;
+        }
+        params["properties"] = props;
+
+        QJsonObject fn;
+        fn["name"] = decl["name"];
+        fn["description"] = decl["description"];
+        fn["parameters"] = params;
+
+        QJsonObject tool;
+        tool["type"] = "function";
+        tool["function"] = fn;
+        openaiTools.append(tool);
+    }
+    return openaiTools;
 }
 
 void GenAICopilot::testConnection()
 {
+    if (m_agentRunning) {
+        stopAgent();
+    }
     m_isTestingConnection = true;
+    m_aborted = false;
     emit thinking(tr("Testing GenAI connection..."));
 
     if (m_backend == BACKEND_BUILTIN) {
+        m_isTestingConnection = false;
         emit testConnectionResult(true, tr("Built-in Offline RFID Expert is ready and functional!"));
         return;
     }
 
     if (m_backend == BACKEND_OLLAMA) {
-        QUrl url(m_endpoint.isEmpty() ? "http://localhost:11434/api/generate" : m_endpoint);
+        QUrl url(m_endpoint.isEmpty() ? defaultEndpointFor(BACKEND_OLLAMA) : m_endpoint);
         QNetworkRequest req(url);
         req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
 
         QJsonObject json;
-        json["model"] = m_model.isEmpty() ? "llama3.2" : m_model;
+        json["model"] = m_model.isEmpty() ? defaultModelFor(BACKEND_OLLAMA) : m_model;
         json["prompt"] = "Respond with 'OK'";
         json["stream"] = false;
 
-        m_netManager->post(req, QJsonDocument(json).toJson());
-    } else if (m_backend == BACKEND_OPENAI) {
-        QUrl url(m_endpoint.isEmpty() ? "https://api.openai.com/v1/chat/completions" : m_endpoint);
+        m_activeReply = m_netManager->post(req, QJsonDocument(json).toJson());
+        m_requestTimer->start(20000);
+        return;
+    }
+
+    if (m_backend == BACKEND_GEMINI) {
+        QString key = resolvedApiKey();
+        if (key.isEmpty()) {
+            m_isTestingConnection = false;
+            emit testConnectionResult(false, tr("Missing Gemini API key. Enter an API key or set the GEMINI_API_KEY environment variable."));
+            return;
+        }
+
+        QUrl url = buildGeminiUrl();
+        QNetworkRequest req(url);
+        req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
+        req.setRawHeader("x-goog-api-key", key.toUtf8());
+
+        QJsonObject json;
+        QJsonArray contents;
+        QJsonObject userTurn;
+        userTurn["role"] = "user";
+        QJsonArray parts;
+        QJsonObject part;
+        part["text"] = "Reply with OK.";
+        parts.append(part);
+        userTurn["parts"] = parts;
+        contents.append(userTurn);
+        json["contents"] = contents;
+
+        m_activeReply = m_netManager->post(req, QJsonDocument(json).toJson());
+        m_requestTimer->start(20000);
+        return;
+    }
+
+    if (m_backend == BACKEND_OPENAI) {
+        QUrl url(m_endpoint.isEmpty() ? defaultEndpointFor(BACKEND_OPENAI) : m_endpoint);
         QNetworkRequest req(url);
         req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
         if (!m_apiKey.isEmpty()) {
@@ -96,7 +637,7 @@ void GenAICopilot::testConnection()
         }
 
         QJsonObject json;
-        json["model"] = m_model.isEmpty() ? "gpt-4o-mini" : m_model;
+        json["model"] = m_model.isEmpty() ? defaultModelFor(BACKEND_OPENAI) : m_model;
         QJsonArray messages;
         QJsonObject msg;
         msg["role"] = "user";
@@ -104,13 +645,14 @@ void GenAICopilot::testConnection()
         messages.append(msg);
         json["messages"] = messages;
 
-        m_netManager->post(req, QJsonDocument(json).toJson());
+        m_activeReply = m_netManager->post(req, QJsonDocument(json).toJson());
+        m_requestTimer->start(20000);
     }
 }
 
 void GenAICopilot::sendOllamaRequest(const QString &prompt, const QString &context)
 {
-    QUrl url(m_endpoint.isEmpty() ? "http://localhost:11434/api/generate" : m_endpoint);
+    QUrl url(m_endpoint.isEmpty() ? defaultEndpointFor(BACKEND_OLLAMA) : m_endpoint);
     QNetworkRequest req(url);
     req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
 
@@ -119,19 +661,58 @@ void GenAICopilot::sendOllamaRequest(const QString &prompt, const QString &conte
         "Terminal Output Context:\n%1\n\n"
         "User Request:\n%2\n\n"
         "Provide a concise, helpful explanation and explicitly format any recommended Proxmark3 commands on lines starting with 'pm3> <command>'."
-    ).arg(context.right(1500)).arg(prompt);
+    ).arg(context.right(1500), prompt);
 
     QJsonObject json;
-    json["model"] = m_model.isEmpty() ? "llama3.2" : m_model;
+    json["model"] = m_model.isEmpty() ? defaultModelFor(BACKEND_OLLAMA) : m_model;
     json["prompt"] = fullPrompt;
     json["stream"] = false;
 
-    m_netManager->post(req, QJsonDocument(json).toJson());
+    m_activeReply = m_netManager->post(req, QJsonDocument(json).toJson());
+    m_requestTimer->start(kDefaultRequestTimeoutMs);
 }
 
-void GenAICopilot::sendOpenAIRequest(const QString &prompt, const QString &context)
+void GenAICopilot::sendGeminiRequest(bool allowTools)
 {
-    QUrl url(m_endpoint.isEmpty() ? "https://api.openai.com/v1/chat/completions" : m_endpoint);
+    if (m_aborted) return;
+
+    QUrl url = buildGeminiUrl();
+    QNetworkRequest req(url);
+    req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
+    QString key = resolvedApiKey();
+    if (!key.isEmpty()) {
+        req.setRawHeader("x-goog-api-key", key.toUtf8());
+    }
+
+    QJsonObject json;
+
+    QJsonObject sysInst;
+    QJsonArray sysParts;
+    QJsonObject sysPart;
+    sysPart["text"] = buildAgentSystemPrompt();
+    sysParts.append(sysPart);
+    sysInst["parts"] = sysParts;
+    json["system_instruction"] = sysInst;
+
+    json["contents"] = m_geminiHistory;
+
+    if (allowTools) {
+        json["tools"] = buildGeminiToolDeclarations();
+    }
+
+    QJsonObject genCfg;
+    genCfg["temperature"] = 0.2;
+    json["generationConfig"] = genCfg;
+
+    m_activeReply = m_netManager->post(req, QJsonDocument(json).toJson(QJsonDocument::Compact));
+    m_requestTimer->start(kDefaultRequestTimeoutMs);
+}
+
+void GenAICopilot::sendOpenAIRequest(bool allowTools)
+{
+    if (m_aborted) return;
+
+    QUrl url(m_endpoint.isEmpty() ? defaultEndpointFor(BACKEND_OPENAI) : m_endpoint);
     QNetworkRequest req(url);
     req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
     if (!m_apiKey.isEmpty()) {
@@ -139,71 +720,419 @@ void GenAICopilot::sendOpenAIRequest(const QString &prompt, const QString &conte
     }
 
     QJsonObject json;
-    json["model"] = m_model.isEmpty() ? "gpt-4o-mini" : m_model;
+    json["model"] = m_model.isEmpty() ? defaultModelFor(BACKEND_OPENAI) : m_model;
 
     QJsonArray messages;
     QJsonObject sysMsg;
     sysMsg["role"] = "system";
-    sysMsg["content"] = "You are an elite Proxmark3 and RFID security copilot. Answer concisely. Format actionable PM3 commands on lines starting with 'pm3> <command>'.";
+    sysMsg["content"] = buildAgentSystemPrompt();
     messages.append(sysMsg);
 
-    QJsonObject userMsg;
-    userMsg["role"] = "user";
-    userMsg["content"] = QString("Recent Terminal Context:\n%1\n\nUser Question:\n%2").arg(context.right(1500)).arg(prompt);
-    messages.append(userMsg);
-
+    for (const QJsonValue &v : m_openaiHistory) {
+        messages.append(v);
+    }
     json["messages"] = messages;
 
-    m_netManager->post(req, QJsonDocument(json).toJson());
+    if (allowTools) {
+        json["tools"] = buildOpenAIToolDeclarations();
+        json["tool_choice"] = "auto";
+    }
+
+    m_activeReply = m_netManager->post(req, QJsonDocument(json).toJson(QJsonDocument::Compact));
+    m_requestTimer->start(kDefaultRequestTimeoutMs);
+}
+
+void GenAICopilot::onRequestTimeout()
+{
+    if (m_activeReply) {
+        emit agentLog(tr("[⚠️ GenAI Copilot] Request timed out after %1s.").arg(kDefaultRequestTimeoutMs / 1000));
+        m_activeReply->abort();
+    }
+}
+
+QString GenAICopilot::extractApiErrorMessage(const QByteArray &rawData, const QString &fallback) const
+{
+    QJsonDocument errDoc = QJsonDocument::fromJson(rawData);
+    if (errDoc.isObject()) {
+        QJsonObject root = errDoc.object();
+        if (root.contains("error")) {
+            QJsonValue errVal = root["error"];
+            if (errVal.isObject()) {
+                QString msg = errVal.toObject()["message"].toString();
+                if (!msg.isEmpty()) return msg;
+            } else if (errVal.isString() && !errVal.toString().isEmpty()) {
+                return errVal.toString();
+            }
+        }
+        if (root.contains("message") && root["message"].isString()) {
+            return root["message"].toString();
+        }
+    }
+    return fallback;
 }
 
 void GenAICopilot::onNetworkReply(QNetworkReply *reply)
 {
     reply->deleteLater();
+    if (reply == m_activeReply) {
+        m_activeReply = nullptr;
+    }
+    m_requestTimer->stop();
+
+    QByteArray rawData = reply->readAll();
 
     if (m_isTestingConnection) {
         m_isTestingConnection = false;
         if (reply->error() == QNetworkReply::NoError) {
-            emit testConnectionResult(true, tr("Successfully connected to GenAI backend (%1)!").arg(m_model));
+            QString modeNote = (m_backend == BACKEND_GEMINI && m_agentMode)
+                ? tr(" (Native Agentic Function Calling enabled)")
+                : QString();
+            emit testConnectionResult(true, tr("Successfully connected to %1%2!").arg(m_model, modeNote));
         } else {
-            emit testConnectionResult(false, tr("Connection error: %1").arg(reply->errorString()));
+            QString detail = extractApiErrorMessage(rawData, reply->errorString());
+            emit testConnectionResult(false, tr("Connection error: %1").arg(detail));
         }
+        return;
+    }
+
+    if (m_aborted || reply->error() == QNetworkReply::OperationCanceledError) {
+        setAgentRunning(false);
         return;
     }
 
     if (reply->error() != QNetworkReply::NoError) {
-        // Fallback to built-in engine if remote model fails or is offline
-        QStringList cmds;
-        QString fallbackAnswer = solveWithBuiltinEngine(m_pendingQuery, m_pendingContext, cmds);
-        QString errorNote = QString(tr("[⚠️ Note: Remote GenAI backend (%1) was unreachable. Falling back to Built-in RFID Expert Engine.]\n\n%2"))
-            .arg(reply->errorString()).arg(fallbackAnswer);
-        emit responseReady(errorNote, cmds);
+        QString detail = extractApiErrorMessage(rawData, reply->errorString());
+        emit errorOccurred(detail);
+
+        // If we haven't executed any agentic steps yet, fall back gracefully to Built-in RFID Expert
+        if (m_currentStep == 0) {
+            if (m_backend == BACKEND_GEMINI && !m_geminiHistory.isEmpty()) {
+                m_geminiHistory.removeLast();
+            } else if (m_backend == BACKEND_OPENAI && !m_openaiHistory.isEmpty()) {
+                m_openaiHistory.removeLast();
+            }
+            setAgentRunning(false);
+            QStringList cmds;
+            QString fallbackAnswer = solveWithBuiltinEngine(m_pendingQuery, m_pendingContext, cmds);
+            QString errorNote = tr("[⚠️ Remote GenAI backend error: %1. Falling back to Built-in RFID Expert.]\n\n%2")
+                .arg(detail, fallbackAnswer);
+            emit responseReady(errorNote, cmds);
+        } else {
+            setAgentRunning(false);
+            finishAgentTurn(tr("[⚠️ Agent interrupted by API error on step %1: %2]").arg(m_currentStep + 1).arg(detail));
+        }
         return;
     }
 
-    QByteArray rawData = reply->readAll();
     QJsonDocument doc = QJsonDocument::fromJson(rawData);
-    QString rawAnswer;
+    if (!doc.isObject()) {
+        setAgentRunning(false);
+        emit errorOccurred(tr("Invalid JSON response from GenAI backend."));
+        finishAgentTurn(tr("Received an unreadable response from the AI backend."));
+        return;
+    }
 
-    if (m_backend == BACKEND_OLLAMA) {
-        rawAnswer = doc.object()["response"].toString();
+    if (m_backend == BACKEND_GEMINI) {
+        handleGeminiReply(doc);
     } else if (m_backend == BACKEND_OPENAI) {
-        QJsonArray choices = doc.object()["choices"].toArray();
-        if (!choices.isEmpty()) {
-            rawAnswer = choices[0].toObject()["message"].toObject()["content"].toString();
+        handleOpenAIReply(doc);
+    } else if (m_backend == BACKEND_OLLAMA) {
+        QString rawAnswer = doc.object()["response"].toString();
+        setAgentRunning(false);
+        if (rawAnswer.trimmed().isEmpty()) {
+            QStringList cmds;
+            rawAnswer = solveWithBuiltinEngine(m_pendingQuery, m_pendingContext, cmds);
+            emit responseReady(rawAnswer, cmds);
+            return;
+        }
+        finishAgentTurn(rawAnswer);
+    }
+}
+
+void GenAICopilot::handleGeminiReply(const QJsonDocument &doc)
+{
+    QJsonObject root = doc.object();
+    QJsonArray candidates = root["candidates"].toArray();
+    if (candidates.isEmpty()) {
+        QString blockReason = root["promptFeedback"].toObject()["blockReason"].toString();
+        QString msg = blockReason.isEmpty()
+            ? tr("Gemini returned no candidates.")
+            : tr("Gemini blocked the response (reason: %1).").arg(blockReason);
+        setAgentRunning(false);
+        finishAgentTurn(msg);
+        return;
+    }
+
+    QJsonObject candidate = candidates[0].toObject();
+    QJsonObject content = candidate["content"].toObject();
+    QJsonArray parts = content["parts"].toArray();
+
+    // Record exact model content (including thoughtSignature / functionCall) in history
+    QJsonObject modelTurn;
+    modelTurn["role"] = "model";
+    modelTurn["parts"] = parts;
+    m_geminiHistory.append(modelTurn);
+    trimHistories();
+
+    QStringList visibleTextParts;
+    QList<PendingToolCall> toolCalls;
+
+    for (const QJsonValue &pv : parts) {
+        QJsonObject part = pv.toObject();
+        if (part.contains("functionCall")) {
+            QJsonObject fc = part["functionCall"].toObject();
+            PendingToolCall tc;
+            tc.name = fc["name"].toString();
+            tc.args = fc["args"].toObject();
+            tc.callId = fc.contains("id") && !fc["id"].toString().isEmpty()
+                ? fc["id"].toString()
+                : QString("gemini_call_%1").arg(++m_callCounter);
+            if (!tc.name.isEmpty()) {
+                toolCalls.append(tc);
+            }
+        } else if (part.contains("text")) {
+            // Skip internal thinking parts (Gemini 2.5+ sets "thought": true)
+            if (!part["thought"].toBool(false)) {
+                QString t = part["text"].toString().trimmed();
+                if (!t.isEmpty()) {
+                    visibleTextParts.append(t);
+                }
+            }
         }
     }
 
-    if (rawAnswer.trimmed().isEmpty()) {
-        QStringList cmds;
-        rawAnswer = solveWithBuiltinEngine(m_pendingQuery, m_pendingContext, cmds);
-        emit responseReady(rawAnswer, cmds);
+    if (!toolCalls.isEmpty() && m_agentMode) {
+        if (!visibleTextParts.isEmpty()) {
+            emit agentLog(QString("[🤖 Gemini Agent] %1").arg(visibleTextParts.join("\n")));
+        }
+
+        if (m_currentStep >= m_maxAgentSteps) {
+            // Remove the tool-call model turn we cannot fulfill and ask for final wrap-up without tools
+            m_geminiHistory.removeLast();
+            emit agentLog(tr("[🤖 Gemini Agent] Reached max step limit (%1). Requesting final summary...").arg(m_maxAgentSteps));
+            QJsonObject wrapTurn;
+            wrapTurn["role"] = "user";
+            QJsonArray wrapParts;
+            QJsonObject wp;
+            wp["text"] = "Maximum tool steps reached. Summarize your findings so far and list any recommended next pm3> commands.";
+            wrapParts.append(wp);
+            wrapTurn["parts"] = wrapParts;
+            m_geminiHistory.append(wrapTurn);
+            sendGeminiRequest(false);
+            return;
+        }
+
+        m_pendingToolCalls = toolCalls;
+        m_collectedToolResults.clear();
+        dispatchNextToolCall();
         return;
     }
 
+    QString finalAnswer = visibleTextParts.join("\n\n").trimmed();
+    setAgentRunning(false);
+    if (finalAnswer.isEmpty()) {
+        QString finishReason = candidate["finishReason"].toString();
+        finalAnswer = tr("Gemini completed with no text output (finishReason: %1).").arg(finishReason);
+    }
+    finishAgentTurn(finalAnswer);
+}
+
+void GenAICopilot::handleOpenAIReply(const QJsonDocument &doc)
+{
+    QJsonArray choices = doc.object()["choices"].toArray();
+    if (choices.isEmpty()) {
+        setAgentRunning(false);
+        QStringList cmds;
+        QString fallback = solveWithBuiltinEngine(m_pendingQuery, m_pendingContext, cmds);
+        emit responseReady(fallback, cmds);
+        return;
+    }
+
+    QJsonObject message = choices[0].toObject()["message"].toObject();
+    m_openaiHistory.append(message);
+    trimHistories();
+
+    QString contentText = message["content"].toString().trimmed();
+    QJsonArray rawToolCalls = message["tool_calls"].toArray();
+
+    if (!rawToolCalls.isEmpty() && m_agentMode) {
+        if (!contentText.isEmpty()) {
+            emit agentLog(QString("[🤖 Agent] %1").arg(contentText));
+        }
+
+        if (m_currentStep >= m_maxAgentSteps) {
+            m_openaiHistory.removeLast();
+            emit agentLog(tr("[🤖 Agent] Reached max step limit (%1). Requesting final summary...").arg(m_maxAgentSteps));
+            QJsonObject wrapMsg;
+            wrapMsg["role"] = "user";
+            wrapMsg["content"] = "Maximum tool steps reached. Summarize your findings so far and list any recommended next pm3> commands.";
+            m_openaiHistory.append(wrapMsg);
+            sendOpenAIRequest(false);
+            return;
+        }
+
+        m_pendingToolCalls.clear();
+        m_collectedToolResults.clear();
+        for (const QJsonValue &v : rawToolCalls) {
+            QJsonObject tcObj = v.toObject();
+            QJsonObject fnObj = tcObj["function"].toObject();
+            PendingToolCall tc;
+            tc.callId = tcObj["id"].toString();
+            if (tc.callId.isEmpty()) {
+                tc.callId = QString("openai_call_%1").arg(++m_callCounter);
+            }
+            tc.name = fnObj["name"].toString();
+            QString argsStr = fnObj["arguments"].toString();
+            QJsonDocument argsDoc = QJsonDocument::fromJson(argsStr.toUtf8());
+            tc.args = argsDoc.isObject() ? argsDoc.object() : QJsonObject();
+            if (!tc.name.isEmpty()) {
+                m_pendingToolCalls.append(tc);
+            }
+        }
+
+        if (!m_pendingToolCalls.isEmpty()) {
+            dispatchNextToolCall();
+            return;
+        }
+    }
+
+    setAgentRunning(false);
+    if (contentText.isEmpty()) {
+        QStringList cmds;
+        contentText = solveWithBuiltinEngine(m_pendingQuery, m_pendingContext, cmds);
+        emit responseReady(contentText, cmds);
+        return;
+    }
+    finishAgentTurn(contentText);
+}
+
+void GenAICopilot::dispatchNextToolCall()
+{
+    if (m_aborted) {
+        setAgentRunning(false);
+        return;
+    }
+
+    if (m_pendingToolCalls.isEmpty()) {
+        // All tool calls in this model turn are complete -> send results back to model
+        m_currentStep++;
+        bool allowMoreTools = (m_currentStep < m_maxAgentSteps);
+
+        if (m_backend == BACKEND_GEMINI) {
+            QJsonObject userTurn;
+            userTurn["role"] = "user";
+            QJsonArray parts;
+            for (const CollectedToolResult &r : m_collectedToolResults) {
+                QJsonObject fnResp;
+                fnResp["name"] = r.name;
+                fnResp["response"] = r.response;
+                if (!r.callId.isEmpty() && !r.callId.startsWith("gemini_call_")) {
+                    fnResp["id"] = r.callId;
+                }
+                QJsonObject part;
+                part["functionResponse"] = fnResp;
+                parts.append(part);
+            }
+            userTurn["parts"] = parts;
+            m_geminiHistory.append(userTurn);
+            trimHistories();
+
+            emit thinking(tr("Gemini Agent analyzing tool output (step %1/%2)...").arg(m_currentStep + 1).arg(m_maxAgentSteps));
+            sendGeminiRequest(allowMoreTools);
+        } else if (m_backend == BACKEND_OPENAI) {
+            for (const CollectedToolResult &r : m_collectedToolResults) {
+                QJsonObject toolMsg;
+                toolMsg["role"] = "tool";
+                toolMsg["tool_call_id"] = r.callId;
+                toolMsg["content"] = QString::fromUtf8(QJsonDocument(r.response).toJson(QJsonDocument::Compact));
+                m_openaiHistory.append(toolMsg);
+            }
+            trimHistories();
+
+            emit thinking(tr("Agent analyzing tool output (step %1/%2)...").arg(m_currentStep + 1).arg(m_maxAgentSteps));
+            sendOpenAIRequest(allowMoreTools);
+        }
+        return;
+    }
+
+    PendingToolCall next = m_pendingToolCalls.first();
+    bool needsApproval = shouldRequireApproval(next.name, next.args);
+
+    QString summary;
+    if (next.name == "run_pm3_command") {
+        QString cmd = next.args["command"].toString();
+        QString reason = next.args["reason"].toString();
+        summary = reason.isEmpty()
+            ? QString("run_pm3_command(\"%1\")").arg(cmd)
+            : QString("run_pm3_command(\"%1\") — %2").arg(cmd, reason);
+    } else {
+        QString compactArgs = QString::fromUtf8(QJsonDocument(next.args).toJson(QJsonDocument::Compact));
+        summary = compactArgs == "{}" ? QString("%1()").arg(next.name) : QString("%1(%2)").arg(next.name, compactArgs);
+    }
+
+    emit agentLog(QString("[⚙️ Agent Step %1/%2] %3%4")
+        .arg(m_currentStep + 1)
+        .arg(m_maxAgentSteps)
+        .arg(summary)
+        .arg(needsApproval ? tr(" [awaiting approval]") : ""));
+    emit thinking(tr("Agent running %1...").arg(next.name));
+    emit toolCallRequested(next.callId, next.name, next.args, needsApproval);
+}
+
+void GenAICopilot::submitToolResult(const QString &callId, const QString &toolName, const QJsonObject &result)
+{
+    if (m_aborted || !m_agentRunning) {
+        return;
+    }
+
+    if (m_pendingToolCalls.isEmpty() || m_pendingToolCalls.first().callId != callId) {
+        qWarning() << "GenAICopilot: unexpected tool result for callId" << callId;
+        return;
+    }
+
+    m_pendingToolCalls.removeFirst();
+
+    CollectedToolResult entry;
+    entry.callId = callId;
+    entry.name = toolName;
+    entry.response = result;
+    m_collectedToolResults.append(entry);
+
+    dispatchNextToolCall();
+}
+
+void GenAICopilot::finishAgentTurn(const QString &finalText)
+{
     QStringList extractedCmds;
-    QString cleaned = extractSuggestedCommands(rawAnswer, extractedCmds);
+    QString cleaned = extractSuggestedCommands(finalText, extractedCmds);
     emit responseReady(cleaned, extractedCmds);
+}
+
+void GenAICopilot::trimHistories()
+{
+    while (m_geminiHistory.size() > kMaxHistoryEntries) {
+        m_geminiHistory.removeFirst();
+        // Ensure we don't start on a model turn or functionResponse turn
+        while (!m_geminiHistory.isEmpty()) {
+            QJsonObject first = m_geminiHistory.first().toObject();
+            bool isValidStart = (first["role"].toString() == "user");
+            if (isValidStart) {
+                QJsonArray parts = first["parts"].toArray();
+                if (!parts.isEmpty() && parts[0].toObject().contains("functionResponse")) {
+                    isValidStart = false;
+                }
+            }
+            if (isValidStart) break;
+            m_geminiHistory.removeFirst();
+        }
+    }
+
+    while (m_openaiHistory.size() > kMaxHistoryEntries) {
+        m_openaiHistory.removeFirst();
+        while (!m_openaiHistory.isEmpty() && m_openaiHistory.first().toObject()["role"].toString() != "user") {
+            m_openaiHistory.removeFirst();
+        }
+    }
 }
 
 QString GenAICopilot::extractSuggestedCommands(const QString &text, QStringList &commands)
@@ -290,7 +1219,7 @@ QString GenAICopilot::solveWithBuiltinEngine(const QString &query, const QString
         suggestedCommands << QString("hf mf csetuid %1").arg(uid);
         res = QString(
             "### 🔮 Chinese Magic Card (Gen1a) UID Writing\n"
-            "Chinese Magic Cards (Gen1a) support backdoor backdoor commands to write to Block 0 without keys:\n"
+            "Chinese Magic Cards (Gen1a) support backdoor commands to write to Block 0 without keys:\n"
             "```\npm3> hf mf csetuid %1\n```\n"
             "For direct wipe: `hf mf cwipe`."
         ).arg(uid);

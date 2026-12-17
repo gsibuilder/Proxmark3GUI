@@ -75,8 +75,15 @@ public slots:
     void onQuickStatusClicked();
     void onAiAskClicked();
     void onAiExplainClicked();
+    void onAiStopClicked();
+    void onAiResetClicked();
     void onAiResponseReady(const QString &response, const QStringList &suggestedCommands);
     void onAiThinking(const QString &statusMsg);
+    void onAiAgentLog(const QString &message);
+    void onAiAgentStateChanged(bool running);
+    void onAiToolCallRequested(const QString &callId, const QString &toolName, const QJsonObject &arguments, bool requiresApproval);
+    void onAgentPm3RawOutput(const QString &output);
+    void finishAgentCommandCapture();
     void refreshOutput(const QString& output);
     void refreshCMD(const QString& cmd);
     void setStatusBar(QLabel* target, const QString& text);
@@ -300,9 +307,21 @@ private:
     QPushButton* consoleCloseBtn;
     QPushButton* aiAskBtn;
     QPushButton* aiExplainBtn;
+    QPushButton* aiStopBtn;
+    QPushButton* aiResetBtn;
     bool consoleDrawerVisible;
 
     GenAICopilot* genai;
+
+    // Agentic PM3 command capture state
+    bool m_agentCmdActive;
+    QString m_agentPendingCallId;
+    QString m_agentPendingToolName;
+    QString m_agentPendingCommand;
+    QString m_agentCapturedOutput;
+    int m_agentIdleTimeoutMs;
+    QTimer* m_agentCmdIdleTimer;
+    QTimer* m_agentCmdHardTimer;
 
     // Top Bar & Quick Actions
     QLabel* connectStatusBadge;

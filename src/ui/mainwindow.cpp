@@ -37,6 +37,17 @@ MainWindow::MainWindow(QWidget *parent):
 
     aiAskBtn = nullptr;
     aiExplainBtn = nullptr;
+    aiStopBtn = nullptr;
+    aiResetBtn = nullptr;
+    m_agentCmdActive = false;
+    m_agentIdleTimeoutMs = 2500;
+    m_agentCmdIdleTimer = new QTimer(this);
+    m_agentCmdIdleTimer->setSingleShot(true);
+    connect(m_agentCmdIdleTimer, &QTimer::timeout, this, &MainWindow::finishAgentCommandCapture);
+    m_agentCmdHardTimer = new QTimer(this);
+    m_agentCmdHardTimer->setSingleShot(true);
+    connect(m_agentCmdHardTimer, &QTimer::timeout, this, &MainWindow::finishAgentCommandCapture);
+
     genai = new GenAICopilot(this);
 
     myInfo = new QAction("wh201906", this);
@@ -59,6 +70,9 @@ MainWindow::MainWindow(QWidget *parent):
     genai->loadSettings(settings);
     connect(genai, &GenAICopilot::responseReady, this, &MainWindow::onAiResponseReady);
     connect(genai, &GenAICopilot::thinking, this, &MainWindow::onAiThinking);
+    connect(genai, &GenAICopilot::agentLog, this, &MainWindow::onAiAgentLog);
+    connect(genai, &GenAICopilot::agentStateChanged, this, &MainWindow::onAiAgentStateChanged);
+    connect(genai, &GenAICopilot::toolCallRequested, this, &MainWindow::onAiToolCallRequested);
 
     pm3Thread = new QThread(this);
     connect(QApplication::instance(), &QApplication::aboutToQuit, pm3Thread, &QThread::quit);
@@ -356,6 +370,9 @@ void MainWindow::onPM3StateChanged(bool st, const QString& info)
         setStatusBar(connectStatusBar, tr("Not Connected"));
         if (quickStopTopBtn) quickStopTopBtn->setEnabled(false);
         if (quickPullEmvBtn) quickPullEmvBtn->setEnabled(false);
+        if (m_agentCmdActive) {
+            finishAgentCommandCapture();
+        }
     }
 }
 
@@ -441,6 +458,12 @@ void MainWindow::refreshOutput(const QString& output)
         } else if (trimmed.startsWith("[🤖 GenAI Copilot]") || trimmed.startsWith("[🤖")) {
             fmt.setForeground(QColor("#E040FB"));
             fmt.setFontWeight(QFont::Bold);
+        } else if (trimmed.startsWith("[⚙️ Agent") || trimmed.startsWith("[⚙️")) {
+            fmt.setForeground(QColor("#FFD740"));
+            fmt.setFontWeight(QFont::Bold);
+        } else if (trimmed.startsWith("[⚠️")) {
+            fmt.setForeground(QColor("#FFAB40"));
+            fmt.setFontWeight(QFont::Bold);
         } else if (trimmed.startsWith("[💡 Suggested Command]") || trimmed.startsWith("[💡")) {
             fmt.setForeground(QColor("#00E5FF"));
             fmt.setFontWeight(QFont::Bold);
@@ -495,18 +518,31 @@ void MainWindow::on_Raw_CMDEdit_textChanged(const QString &arg1)
 void MainWindow::on_Raw_sendCMDButton_clicked()
 {
     QString cmd = ui->Raw_CMDEdit->text().trimmed();
-    if(cmd.startsWith("?") || cmd.startsWith("ai ", Qt::CaseInsensitive) || cmd.startsWith("ai:", Qt::CaseInsensitive) || cmd.startsWith("genai ", Qt::CaseInsensitive))
+    if(cmd.startsWith("?") || cmd.startsWith("ai ", Qt::CaseInsensitive) || cmd.startsWith("ai:", Qt::CaseInsensitive) ||
+       cmd.startsWith("genai ", Qt::CaseInsensitive) || cmd.startsWith("gemini ", Qt::CaseInsensitive) ||
+       cmd.startsWith("agent ", Qt::CaseInsensitive) || cmd.compare("/reset", Qt::CaseInsensitive) == 0)
     {
         QString query = cmd;
         if(query.startsWith("?")) query = query.mid(1).trimmed();
         else if(query.startsWith("ai ", Qt::CaseInsensitive)) query = query.mid(3).trimmed();
         else if(query.startsWith("ai:", Qt::CaseInsensitive)) query = query.mid(3).trimmed();
         else if(query.startsWith("genai ", Qt::CaseInsensitive)) query = query.mid(6).trimmed();
+        else if(query.startsWith("gemini ", Qt::CaseInsensitive)) query = query.mid(7).trimmed();
+        else if(query.startsWith("agent ", Qt::CaseInsensitive)) query = query.mid(6).trimmed();
 
         refreshCMD(cmd);
         ui->Raw_CMDEdit->clear();
 
-        QString promptDisplay = QString("\n[🤖 GenAI Copilot] %1\n").arg(query);
+        if(query.compare("/reset", Qt::CaseInsensitive) == 0 || query.compare("reset", Qt::CaseInsensitive) == 0 || query.compare("clear", Qt::CaseInsensitive) == 0) {
+            onAiResetClicked();
+            return;
+        }
+        if(query.compare("stop", Qt::CaseInsensitive) == 0) {
+            onAiStopClicked();
+            return;
+        }
+
+        QString promptDisplay = QString("\n[🤖 Gemini Agent] %1\n").arg(query);
         refreshOutput(promptDisplay);
 
         QString context = ui->Raw_outputEdit->toPlainText().right(2000);
@@ -1495,6 +1531,7 @@ void MainWindow::signalInit()
     connect(pm3, &PM3Process::newOutput, util, &Util::processOutput);
     connect(pm3, &PM3Process::changeClientType, util, &Util::setClientType);
     connect(util, &Util::refreshOutput, this, &MainWindow::refreshOutput);
+    connect(util, &Util::refreshOutput, this, &MainWindow::onAgentPm3RawOutput);
 
     connect(this, &MainWindow::connectPM3, pm3, &PM3Process::connectPM3);
     connect(this, &MainWindow::reconnectPM3, pm3, &PM3Process::reconnectPM3);
@@ -2172,17 +2209,29 @@ void MainWindow::setupConsoleDrawer()
     connect(consoleSaveBtn, &QPushButton::clicked, this, &MainWindow::onConsoleSaveClicked);
     headerLayout->addWidget(consoleSaveBtn);
 
-    aiAskBtn = new QPushButton(tr("✨ Ask AI"), consoleDrawer);
-    aiAskBtn->setToolTip(tr("Ask GenAI Copilot for RFID help or command suggestions"));
+    aiAskBtn = new QPushButton(tr("✨ Ask Agent"), consoleDrawer);
+    aiAskBtn->setToolTip(tr("Ask Gemini Agent to analyze, run diagnostic PM3 commands, or suggest next steps"));
     aiAskBtn->setStyleSheet("background-color: #4a148c; border: 1px solid #aa00ff; color: #ffffff; font-weight: bold; border-radius: 4px; padding: 4px 10px;");
     connect(aiAskBtn, &QPushButton::clicked, this, &MainWindow::onAiAskClicked);
     headerLayout->addWidget(aiAskBtn);
 
     aiExplainBtn = new QPushButton(tr("🤖 Explain Log"), consoleDrawer);
-    aiExplainBtn->setToolTip(tr("Ask GenAI Copilot to analyze recent output and detect vulnerabilities"));
+    aiExplainBtn->setToolTip(tr("Ask Gemini Agent to analyze recent output, run follow-up checks, and detect vulnerabilities"));
     aiExplainBtn->setStyleSheet("background-color: #311b92; border: 1px solid #7c4dff; color: #ffffff; font-weight: bold; border-radius: 4px; padding: 4px 10px;");
     connect(aiExplainBtn, &QPushButton::clicked, this, &MainWindow::onAiExplainClicked);
     headerLayout->addWidget(aiExplainBtn);
+
+    aiStopBtn = new QPushButton(tr("⏹ Stop Agent"), consoleDrawer);
+    aiStopBtn->setToolTip(tr("Abort the currently running Gemini Agent loop"));
+    aiStopBtn->setStyleSheet("background-color: #b71c1c; border: 1px solid #ff5252; color: #ffffff; font-weight: bold; border-radius: 4px; padding: 4px 10px;");
+    aiStopBtn->setVisible(false);
+    connect(aiStopBtn, &QPushButton::clicked, this, &MainWindow::onAiStopClicked);
+    headerLayout->addWidget(aiStopBtn);
+
+    aiResetBtn = new QPushButton(tr("🧹 Reset AI"), consoleDrawer);
+    aiResetBtn->setToolTip(tr("Clear Gemini Agent conversation memory"));
+    connect(aiResetBtn, &QPushButton::clicked, this, &MainWindow::onAiResetClicked);
+    headerLayout->addWidget(aiResetBtn);
 
     ui->Raw_clearOutputButton->setText(tr("🗑️ Clear"));
 
@@ -2197,7 +2246,7 @@ void MainWindow::setupConsoleDrawer()
         vLayout->insertLayout(0, headerLayout);
     }
 
-    ui->Raw_CMDEdit->setPlaceholderText(tr("Type PM3 command, or ask AI with '? <question>' (e.g. ? clone em410x to t5577)..."));
+    ui->Raw_CMDEdit->setPlaceholderText(tr("Type PM3 command, or ask Gemini Agent with 'agent <task>' / '? <question>' (e.g. agent scan card & diagnose)..."));
     ui->Raw_sendCMDButton->setText(tr("Send ↵"));
 
     ui->verticalLayout_2->removeWidget(ui->funcTab);
@@ -2620,13 +2669,13 @@ QString MainWindow::getModernDarkStyle()
 void MainWindow::onAiAskClicked()
 {
     bool ok = false;
-    QString query = QInputDialog::getText(this, tr("Ask GenAI Copilot"),
-                                          tr("Enter your question or task for Proxmark3:\n(e.g., 'how to clone EM410x to T5577', 'crack keys with autopwn')"),
+    QString query = QInputDialog::getText(this, tr("Ask Gemini Agent"),
+                                          tr("Enter your question or task for Proxmark3:\n(e.g., 'scan card on antenna and identify vulnerabilities', 'check antenna tuning', 'clone EM410x to T5577')"),
                                           QLineEdit::Normal, "", &ok);
     if (ok && !query.trimmed().isEmpty()) {
         showConsoleDrawer();
-        refreshCMD("? " + query);
-        QString promptDisplay = QString("\n[🤖 GenAI Copilot] %1\n").arg(query);
+        refreshCMD("agent " + query);
+        QString promptDisplay = QString("\n[🤖 Gemini Agent] %1\n").arg(query);
         refreshOutput(promptDisplay);
         QString context = ui->Raw_outputEdit->toPlainText().right(2000);
         genai->ask(query, context);
@@ -2638,17 +2687,363 @@ void MainWindow::onAiExplainClicked()
     showConsoleDrawer();
     QString context = ui->Raw_outputEdit->toPlainText().right(2000);
     if (context.trimmed().isEmpty()) {
-        refreshOutput("\n[🤖 GenAI Copilot] Console output is currently empty. Run a command like 'hf search', 'lf search', or 'hw tune' first!\n");
+        refreshOutput("\n[🤖 Gemini Agent] Console output is currently empty. Run a command like 'hf search', 'lf search', or 'hw tune' first — or ask the agent to scan for you!\n");
         return;
     }
-    refreshOutput("\n[🤖 GenAI Copilot] Analyzing latest console output & detecting card vulnerabilities...\n");
+    refreshOutput("\n[🤖 Gemini Agent] Analyzing latest console output & detecting card vulnerabilities...\n");
     genai->explainOutput(context);
+}
+
+void MainWindow::onAiStopClicked()
+{
+    if (m_agentCmdActive) {
+        m_agentCmdIdleTimer->stop();
+        m_agentCmdHardTimer->stop();
+        m_agentCmdActive = false;
+        m_agentPendingCallId.clear();
+        m_agentPendingToolName.clear();
+        m_agentPendingCommand.clear();
+        m_agentCapturedOutput.clear();
+    }
+    genai->stopAgent();
+}
+
+void MainWindow::onAiResetClicked()
+{
+    showConsoleDrawer();
+    genai->clearHistory();
+}
+
+void MainWindow::onAiAgentLog(const QString &message)
+{
+    showConsoleDrawer();
+    refreshOutput(message + "\n");
+}
+
+void MainWindow::onAiAgentStateChanged(bool running)
+{
+    if (aiStopBtn) {
+        aiStopBtn->setVisible(running);
+        aiStopBtn->setEnabled(running);
+    }
+    if (!running && m_agentCmdActive) {
+        m_agentCmdIdleTimer->stop();
+        m_agentCmdHardTimer->stop();
+        m_agentCmdActive = false;
+        m_agentPendingCallId.clear();
+        m_agentPendingToolName.clear();
+        m_agentPendingCommand.clear();
+        m_agentCapturedOutput.clear();
+    }
+}
+
+void MainWindow::onAgentPm3RawOutput(const QString &output)
+{
+    if (!m_agentCmdActive) return;
+
+    m_agentCapturedOutput.append(output);
+
+    static QRegularExpression ansiRegex("\x1B\\[[0-9;]*[a-zA-Z]");
+    QString cleanChunk = output;
+    cleanChunk.remove(ansiRegex);
+
+    // If the PM3 interactive prompt returned after some output, finish quickly
+    if (m_agentCapturedOutput.length() > m_agentPendingCommand.length() + 4 &&
+        (cleanChunk.contains("pm3 -->") || cleanChunk.contains("proxmark3>"))) {
+        m_agentCmdIdleTimer->start(350);
+    } else {
+        m_agentCmdIdleTimer->start(m_agentIdleTimeoutMs);
+    }
+}
+
+void MainWindow::finishAgentCommandCapture()
+{
+    if (!m_agentCmdActive) return;
+
+    m_agentCmdIdleTimer->stop();
+    m_agentCmdHardTimer->stop();
+    m_agentCmdActive = false;
+
+    static QRegularExpression ansiRegex("\x1B\\[[0-9;]*[a-zA-Z]");
+    QString cleanOutput = m_agentCapturedOutput;
+    cleanOutput.remove(ansiRegex);
+    cleanOutput = cleanOutput.trimmed();
+    if (cleanOutput.length() > 8000) {
+        cleanOutput = cleanOutput.right(8000);
+    }
+
+    QJsonObject result;
+    result["ok"] = pm3state;
+    result["connected"] = pm3state;
+    result["command"] = m_agentPendingCommand;
+    result["output"] = cleanOutput.isEmpty()
+        ? QString("(no output received within timeout)")
+        : cleanOutput;
+    if (!pm3state) {
+        result["error"] = "Proxmark3 disconnected during command execution.";
+    }
+
+    QString callId = m_agentPendingCallId;
+    QString toolName = m_agentPendingToolName;
+    m_agentPendingCallId.clear();
+    m_agentPendingToolName.clear();
+    m_agentPendingCommand.clear();
+    m_agentCapturedOutput.clear();
+
+    genai->submitToolResult(callId, toolName, result);
+}
+
+void MainWindow::onAiToolCallRequested(const QString &callId, const QString &toolName, const QJsonObject &arguments, bool requiresApproval)
+{
+    showConsoleDrawer();
+
+    if (toolName == "get_pm3_status") {
+        QJsonObject res;
+        res["ok"] = true;
+        res["connected"] = pm3state;
+        res["client_type"] = (Util::getClientType() == Util::CLIENTTYPE_ICEMAN) ? "Iceman/RRG" : "Official";
+        QString workDir = (clientWorkingDir && !clientWorkingDir->path().isEmpty())
+            ? clientWorkingDir->absolutePath()
+            : QDir::currentPath();
+        res["working_dir"] = workDir;
+        res["active_tab"] = (ui->funcTab->currentIndex() >= 0)
+            ? ui->funcTab->tabText(ui->funcTab->currentIndex())
+            : QString();
+
+        QJsonArray tabs;
+        for (int i = 0; i < ui->funcTab->count(); ++i) {
+            tabs.append(ui->funcTab->tabText(i));
+        }
+        res["available_tabs"] = tabs;
+
+        QJsonArray ports;
+        for (const QSerialPortInfo &info : QSerialPortInfo::availablePorts()) {
+            if (!info.isNull()) {
+                QJsonObject p;
+                p["port"] = info.portName();
+                p["description"] = info.description();
+                p["manufacturer"] = info.manufacturer();
+                ports.append(p);
+            }
+        }
+        res["available_ports"] = ports;
+
+        genai->submitToolResult(callId, toolName, res);
+        return;
+    }
+
+    if (toolName == "get_console_output") {
+        int maxChars = arguments.contains("max_chars") ? arguments["max_chars"].toInt(3000) : 3000;
+        if (maxChars < 200) maxChars = 200;
+        if (maxChars > 12000) maxChars = 12000;
+
+        QJsonObject res;
+        res["ok"] = true;
+        res["output"] = ui->Raw_outputEdit->toPlainText().right(maxChars);
+        genai->submitToolResult(callId, toolName, res);
+        return;
+    }
+
+    if (toolName == "switch_gui_tab") {
+        QString target = arguments["tab_name"].toString().trimmed();
+        QString targetLower = target.toLower();
+        QJsonArray availableTabs;
+        int matchedIdx = -1;
+
+        for (int i = 0; i < ui->funcTab->count(); ++i) {
+            QString tabText = ui->funcTab->tabText(i);
+            availableTabs.append(tabText);
+            QString tabLower = tabText.toLower();
+            if (matchedIdx == -1 && !targetLower.isEmpty()) {
+                if (tabLower == targetLower || tabLower.contains(targetLower) ||
+                    (targetLower == "hw" && tabLower.contains("hardware")) ||
+                    (targetLower == "t55" && tabLower.contains("t55"))) {
+                    matchedIdx = i;
+                }
+            }
+        }
+
+        QJsonObject res;
+        res["available_tabs"] = availableTabs;
+        if (matchedIdx != -1) {
+            ui->funcTab->setCurrentIndex(matchedIdx);
+            res["ok"] = true;
+            res["switched_to"] = ui->funcTab->tabText(matchedIdx);
+        } else {
+            res["ok"] = false;
+            res["error"] = QString("No tab matched '%1'.").arg(target);
+        }
+        genai->submitToolResult(callId, toolName, res);
+        return;
+    }
+
+    if (toolName == "list_workspace_files") {
+        QString pattern = arguments["pattern"].toString().trimmed();
+        if (pattern.isEmpty()) pattern = "*";
+
+        QDir dir = (clientWorkingDir && clientWorkingDir->exists() && !clientWorkingDir->path().isEmpty())
+            ? *clientWorkingDir
+            : QDir::current();
+
+        QFileInfoList entries = dir.entryInfoList(QStringList() << pattern, QDir::Files | QDir::Readable, QDir::Time);
+        QJsonArray files;
+        int count = 0;
+        for (const QFileInfo &fi : entries) {
+            if (count++ >= 100) break;
+            QJsonObject f;
+            f["name"] = fi.fileName();
+            f["size_bytes"] = static_cast<qint64>(fi.size());
+            f["modified"] = fi.lastModified().toString(Qt::ISODate);
+            files.append(f);
+        }
+
+        QJsonObject res;
+        res["ok"] = true;
+        res["directory"] = dir.absolutePath();
+        res["pattern"] = pattern;
+        res["files"] = files;
+        genai->submitToolResult(callId, toolName, res);
+        return;
+    }
+
+    if (toolName == "read_dump_file_info") {
+        QString filename = arguments["filename"].toString().trimmed();
+        QDir baseDir = (clientWorkingDir && clientWorkingDir->exists() && !clientWorkingDir->path().isEmpty())
+            ? *clientWorkingDir
+            : QDir::current();
+
+        QJsonObject res;
+        if (filename.isEmpty() || filename.contains("..") || QFileInfo(filename).isAbsolute()) {
+            res["ok"] = false;
+            res["error"] = "Invalid filename. Provide a relative filename inside the Proxmark3 working directory.";
+            genai->submitToolResult(callId, toolName, res);
+            return;
+        }
+
+        QFileInfo fi(baseDir.filePath(filename));
+        QString canonicalBase = QFileInfo(baseDir.absolutePath()).canonicalFilePath();
+        QString canonicalTarget = fi.canonicalFilePath();
+        if (!fi.exists() || !fi.isFile() || canonicalTarget.isEmpty() ||
+            !canonicalTarget.startsWith(canonicalBase + "/")) {
+            res["ok"] = false;
+            res["error"] = QString("File not found in working directory: %1").arg(filename);
+            genai->submitToolResult(callId, toolName, res);
+            return;
+        }
+
+        QFile file(canonicalTarget);
+        if (!file.open(QIODevice::ReadOnly)) {
+            res["ok"] = false;
+            res["error"] = QString("Unable to open file: %1").arg(file.errorString());
+            genai->submitToolResult(callId, toolName, res);
+            return;
+        }
+
+        QByteArray data = file.read(4096);
+        file.close();
+
+        bool isBinary = false;
+        for (int i = 0; i < data.size(); ++i) {
+            unsigned char ch = static_cast<unsigned char>(data[i]);
+            if (ch == 0 || (ch < 0x09) || (ch > 0x0D && ch < 0x20)) {
+                isBinary = true;
+                break;
+            }
+        }
+
+        res["ok"] = true;
+        res["filename"] = fi.fileName();
+        res["size_bytes"] = static_cast<qint64>(fi.size());
+        res["truncated"] = (fi.size() > 4096);
+        res["format"] = isBinary ? "binary" : "text";
+        if (isBinary) {
+            QString hex = QString::fromLatin1(data.left(1024).toHex(' ')).toUpper();
+            res["hex_preview"] = hex;
+        } else {
+            res["text_preview"] = QString::fromUtf8(data);
+        }
+        genai->submitToolResult(callId, toolName, res);
+        return;
+    }
+
+    if (toolName == "run_pm3_command") {
+        QString cmd = arguments["command"].toString().trimmed();
+        QString reason = arguments["reason"].toString().trimmed();
+        int timeoutMs = arguments.contains("timeout_ms") ? arguments["timeout_ms"].toInt(4000) : 4000;
+        if (timeoutMs < 1500) timeoutMs = 1500;
+        if (timeoutMs > 30000) timeoutMs = 30000;
+
+        if (cmd.isEmpty()) {
+            QJsonObject res;
+            res["ok"] = false;
+            res["error"] = "Empty Proxmark3 command.";
+            genai->submitToolResult(callId, toolName, res);
+            return;
+        }
+
+        if (!pm3state) {
+            QJsonObject res;
+            res["ok"] = false;
+            res["connected"] = false;
+            res["command"] = cmd;
+            res["error"] = "Proxmark3 client is not connected. Ask the user to connect their Proxmark3 hardware first.";
+            genai->submitToolResult(callId, toolName, res);
+            return;
+        }
+
+        if (requiresApproval) {
+            QString promptText = tr("Gemini Agent requests permission to run this Proxmark3 command:\n\n"
+                                    "Command:  %1\n%2\n"
+                                    "This command may write, modify, clone, or run an attack against a card/device.\n"
+                                    "Allow execution?")
+                                    .arg(cmd, reason.isEmpty() ? QString() : tr("Reason:   %1\n").arg(reason));
+
+            QMessageBox::StandardButton choice = QMessageBox::question(
+                this,
+                tr("Approve Gemini Agent Command"),
+                promptText,
+                QMessageBox::Yes | QMessageBox::No,
+                QMessageBox::No);
+
+            if (choice != QMessageBox::Yes) {
+                refreshOutput(QString("[⚠️ Gemini Agent] Command denied by user: %1\n").arg(cmd));
+                QJsonObject res;
+                res["ok"] = false;
+                res["approved"] = false;
+                res["command"] = cmd;
+                res["error"] = "User denied permission to execute this command.";
+                genai->submitToolResult(callId, toolName, res);
+                return;
+            }
+        }
+
+        m_agentCmdActive = true;
+        m_agentPendingCallId = callId;
+        m_agentPendingToolName = toolName;
+        m_agentPendingCommand = cmd;
+        m_agentCapturedOutput.clear();
+        m_agentIdleTimeoutMs = qMin(timeoutMs, 4000);
+
+        refreshCMD(cmd);
+        util->execCMD(cmd);
+
+        m_agentCmdIdleTimer->start(m_agentIdleTimeoutMs);
+        m_agentCmdHardTimer->start(qMax(timeoutMs * 2, 10000));
+        return;
+    }
+
+    QJsonObject res;
+    res["ok"] = false;
+    res["error"] = QString("Unknown tool: %1").arg(toolName);
+    genai->submitToolResult(callId, toolName, res);
 }
 
 void MainWindow::onAiResponseReady(const QString &response, const QStringList &suggestedCommands)
 {
-    QString formatted = QString("[🤖 GenAI Copilot]\n%1\n").arg(response);
-    refreshOutput(formatted);
+    QString header = (genai->backendType() == GenAICopilot::BACKEND_GEMINI && genai->agentMode())
+        ? QString("[🤖 Gemini Agent]\n%1\n").arg(response)
+        : QString("[🤖 GenAI Copilot]\n%1\n").arg(response);
+    refreshOutput(header);
 
     if (!suggestedCommands.isEmpty()) {
         for (const QString &c : suggestedCommands) {
@@ -2658,7 +3053,7 @@ void MainWindow::onAiResponseReady(const QString &response, const QStringList &s
         ui->Raw_CMDEdit->setFocus();
         ui->Raw_CMDEdit->selectAll();
     }
-    setStatusBar(programStatusBar, tr("GenAI response complete"));
+    setStatusBar(programStatusBar, tr("Gemini Agent response complete"));
 }
 
 void MainWindow::onAiThinking(const QString &statusMsg)
@@ -2671,17 +3066,19 @@ void MainWindow::setupGenAISettings()
     QLayout* sLayout = ui->settingsTab->layout();
     if (!sLayout) return;
 
-    QGroupBox* aiGroup = new QGroupBox(tr("🤖 GenAI Copilot Configuration"), ui->settingsTab);
+    QGroupBox* aiGroup = new QGroupBox(tr("🤖 Gemini Agent & GenAI Copilot Configuration"), ui->settingsTab);
     QVBoxLayout* gLayout = new QVBoxLayout(aiGroup);
     gLayout->setSpacing(8);
 
     QHBoxLayout* row1 = new QHBoxLayout();
     QLabel* lblBackend = new QLabel(tr("Backend Engine:"), aiGroup);
     QComboBox* comboBackend = new QComboBox(aiGroup);
+    comboBackend->addItem(tr("Google Gemini (Native Agentic API)"), static_cast<int>(GenAICopilot::BACKEND_GEMINI));
     comboBackend->addItem(tr("Built-in Offline RFID Expert (Zero Config)"), static_cast<int>(GenAICopilot::BACKEND_BUILTIN));
     comboBackend->addItem(tr("Local Ollama (http://localhost:11434)"), static_cast<int>(GenAICopilot::BACKEND_OLLAMA));
-    comboBackend->addItem(tr("Custom OpenAI / Gemini REST API"), static_cast<int>(GenAICopilot::BACKEND_OPENAI));
-    comboBackend->setCurrentIndex(static_cast<int>(genai->backendType()));
+    comboBackend->addItem(tr("Custom OpenAI-Compatible API"), static_cast<int>(GenAICopilot::BACKEND_OPENAI));
+    int currentBackendIdx = comboBackend->findData(static_cast<int>(genai->backendType()));
+    comboBackend->setCurrentIndex(currentBackendIdx >= 0 ? currentBackendIdx : 0);
     row1->addWidget(lblBackend);
     row1->addWidget(comboBackend, 1);
     gLayout->addLayout(row1);
@@ -2704,66 +3101,153 @@ void MainWindow::setupGenAISettings()
     QLabel* lblKey = new QLabel(tr("API Key:"), aiGroup);
     QLineEdit* editKey = new QLineEdit(genai->apiKey(), aiGroup);
     editKey->setEchoMode(QLineEdit::Password);
-    editKey->setPlaceholderText(tr("Optional for Local Ollama / Builtin"));
+    editKey->setPlaceholderText(tr("Gemini API Key (or set GEMINI_API_KEY env var)"));
     row4->addWidget(lblKey);
     row4->addWidget(editKey, 1);
     gLayout->addLayout(row4);
 
+    // Agentic configuration row
+    QHBoxLayout* rowAgent = new QHBoxLayout();
+    QCheckBox* chkAgentMode = new QCheckBox(tr("Enable Agentic Mode (Autonomous Tool & PM3 Execution)"), aiGroup);
+    chkAgentMode->setChecked(genai->agentMode());
+    rowAgent->addWidget(chkAgentMode);
+    rowAgent->addStretch(1);
+    gLayout->addLayout(rowAgent);
+
+    QHBoxLayout* rowPolicy = new QHBoxLayout();
+    QLabel* lblPolicy = new QLabel(tr("Command Approval:"), aiGroup);
+    QComboBox* comboPolicy = new QComboBox(aiGroup);
+    comboPolicy->addItem(tr("Confirm write / attack commands (Recommended)"), static_cast<int>(GenAICopilot::APPROVAL_CONFIRM_WRITE));
+    comboPolicy->addItem(tr("Auto-execute all PM3 commands (Full Auto)"), static_cast<int>(GenAICopilot::APPROVAL_AUTO_ALL));
+    comboPolicy->addItem(tr("Confirm every PM3 command"), static_cast<int>(GenAICopilot::APPROVAL_CONFIRM_ALL));
+    int currentPolicyIdx = comboPolicy->findData(static_cast<int>(genai->approvalPolicy()));
+    comboPolicy->setCurrentIndex(currentPolicyIdx >= 0 ? currentPolicyIdx : 0);
+
+    QLabel* lblMaxSteps = new QLabel(tr("Max Steps:"), aiGroup);
+    QSpinBox* spinMaxSteps = new QSpinBox(aiGroup);
+    spinMaxSteps->setRange(1, 25);
+    spinMaxSteps->setValue(genai->maxAgentSteps());
+    spinMaxSteps->setToolTip(tr("Maximum autonomous tool-calling iterations per request"));
+
+    rowPolicy->addWidget(lblPolicy);
+    rowPolicy->addWidget(comboPolicy, 1);
+    rowPolicy->addWidget(lblMaxSteps);
+    rowPolicy->addWidget(spinMaxSteps);
+    gLayout->addLayout(rowPolicy);
+
+    QLabel* lblEnvHint = new QLabel(aiGroup);
+    bool hasEnvKey = !QString::fromUtf8(qgetenv("GEMINI_API_KEY")).trimmed().isEmpty();
+    lblEnvHint->setText(hasEnvKey
+        ? tr("✓ GEMINI_API_KEY environment variable detected (used automatically when API Key field is blank).")
+        : tr("Tip: Use 'agent <task>' or '? <question>' in the console. Set GEMINI_API_KEY or paste your key above."));
+    lblEnvHint->setStyleSheet(hasEnvKey ? "color: #00e676; font-size: 9pt;" : "color: #8c8ea0; font-size: 9pt;");
+    gLayout->addWidget(lblEnvHint);
+
     QHBoxLayout* row5 = new QHBoxLayout();
     QPushButton* btnSave = new QPushButton(tr("💾 Save AI Settings"), aiGroup);
     QPushButton* btnTest = new QPushButton(tr("⚡ Test Connection"), aiGroup);
+    QPushButton* btnResetMem = new QPushButton(tr("🧹 Clear Agent Memory"), aiGroup);
     row5->addWidget(btnSave);
     row5->addWidget(btnTest);
+    row5->addWidget(btnResetMem);
     row5->addStretch(1);
     gLayout->addLayout(row5);
 
-    connect(comboBackend, QOverload<int>::of(&QComboBox::currentIndexChanged), [=](int idx) {
-        if (idx == GenAICopilot::BACKEND_BUILTIN) {
+    auto updateBackendFields = [=](GenAICopilot::BackendType backend, bool applyDefaults) {
+        if (backend == GenAICopilot::BACKEND_BUILTIN) {
             editEndpoint->setEnabled(false);
             editModel->setEnabled(false);
             editKey->setEnabled(false);
-        } else if (idx == GenAICopilot::BACKEND_OLLAMA) {
+            chkAgentMode->setEnabled(false);
+            comboPolicy->setEnabled(false);
+            spinMaxSteps->setEnabled(false);
+        } else if (backend == GenAICopilot::BACKEND_OLLAMA) {
             editEndpoint->setEnabled(true);
-            if (editEndpoint->text().isEmpty() || editEndpoint->text().contains("api.openai.com")) {
-                editEndpoint->setText("http://localhost:11434/api/generate");
-            }
             editModel->setEnabled(true);
-            if (editModel->text().isEmpty()) editModel->setText("llama3.2");
             editKey->setEnabled(false);
-        } else {
-            editEndpoint->setEnabled(true);
-            if (editEndpoint->text().isEmpty() || editEndpoint->text().contains("11434")) {
-                editEndpoint->setText("https://api.openai.com/v1/chat/completions");
+            chkAgentMode->setEnabled(false);
+            comboPolicy->setEnabled(false);
+            spinMaxSteps->setEnabled(false);
+            if (applyDefaults) {
+                if (editEndpoint->text().isEmpty() || editEndpoint->text().contains("openai.com") || editEndpoint->text().contains("googleapis.com")) {
+                    editEndpoint->setText(GenAICopilot::defaultEndpointFor(GenAICopilot::BACKEND_OLLAMA));
+                }
+                if (editModel->text().isEmpty() || editModel->text().startsWith("gemini") || editModel->text().startsWith("gpt-")) {
+                    editModel->setText(GenAICopilot::defaultModelFor(GenAICopilot::BACKEND_OLLAMA));
+                }
             }
+        } else if (backend == GenAICopilot::BACKEND_GEMINI) {
+            editEndpoint->setEnabled(true);
             editModel->setEnabled(true);
-            if (editModel->text().isEmpty()) editModel->setText("gpt-4o-mini");
             editKey->setEnabled(true);
+            editKey->setPlaceholderText(tr("Gemini API Key (or set GEMINI_API_KEY env var)"));
+            chkAgentMode->setEnabled(true);
+            comboPolicy->setEnabled(chkAgentMode->isChecked());
+            spinMaxSteps->setEnabled(chkAgentMode->isChecked());
+            if (applyDefaults) {
+                if (editEndpoint->text().isEmpty() || editEndpoint->text().contains("11434") || editEndpoint->text().contains("openai.com")) {
+                    editEndpoint->setText(GenAICopilot::defaultEndpointFor(GenAICopilot::BACKEND_GEMINI));
+                }
+                if (editModel->text().isEmpty() || editModel->text().startsWith("llama") || editModel->text().startsWith("gpt-") || editModel->text() == "builtin-rfid-expert") {
+                    editModel->setText(GenAICopilot::defaultModelFor(GenAICopilot::BACKEND_GEMINI));
+                }
+            }
+        } else {
+            // BACKEND_OPENAI
+            editEndpoint->setEnabled(true);
+            editModel->setEnabled(true);
+            editKey->setEnabled(true);
+            editKey->setPlaceholderText(tr("OpenAI / Compatible API Key"));
+            chkAgentMode->setEnabled(true);
+            comboPolicy->setEnabled(chkAgentMode->isChecked());
+            spinMaxSteps->setEnabled(chkAgentMode->isChecked());
+            if (applyDefaults) {
+                if (editEndpoint->text().isEmpty() || editEndpoint->text().contains("11434") || editEndpoint->text().contains("generativelanguage.googleapis.com")) {
+                    editEndpoint->setText(GenAICopilot::defaultEndpointFor(GenAICopilot::BACKEND_OPENAI));
+                }
+                if (editModel->text().isEmpty() || editModel->text().startsWith("llama") || editModel->text().startsWith("gemini") || editModel->text() == "builtin-rfid-expert") {
+                    editModel->setText(GenAICopilot::defaultModelFor(GenAICopilot::BACKEND_OPENAI));
+                }
+            }
         }
+    };
+
+    connect(comboBackend, QOverload<int>::of(&QComboBox::currentIndexChanged), [=](int) {
+        GenAICopilot::BackendType b = static_cast<GenAICopilot::BackendType>(comboBackend->currentData().toInt());
+        updateBackendFields(b, true);
     });
 
-    int initialBackend = static_cast<int>(genai->backendType());
-    if (initialBackend == GenAICopilot::BACKEND_BUILTIN) {
-        editEndpoint->setEnabled(false);
-        editModel->setEnabled(false);
-        editKey->setEnabled(false);
-    }
+    connect(chkAgentMode, &QCheckBox::toggled, [=](bool checked) {
+        GenAICopilot::BackendType b = static_cast<GenAICopilot::BackendType>(comboBackend->currentData().toInt());
+        bool supportsAgent = (b == GenAICopilot::BACKEND_GEMINI || b == GenAICopilot::BACKEND_OPENAI);
+        comboPolicy->setEnabled(supportsAgent && checked);
+        spinMaxSteps->setEnabled(supportsAgent && checked);
+    });
 
-    connect(btnSave, &QPushButton::clicked, [=]() {
+    updateBackendFields(genai->backendType(), false);
+
+    auto applyUiToGenai = [=]() {
         genai->setBackendType(static_cast<GenAICopilot::BackendType>(comboBackend->currentData().toInt()));
         genai->setEndpointUrl(editEndpoint->text().trimmed());
         genai->setModelName(editModel->text().trimmed());
         genai->setApiKey(editKey->text().trimmed());
+        genai->setAgentMode(chkAgentMode->isChecked());
+        genai->setApprovalPolicy(static_cast<GenAICopilot::ApprovalPolicy>(comboPolicy->currentData().toInt()));
+        genai->setMaxAgentSteps(spinMaxSteps->value());
+    };
+
+    connect(btnSave, &QPushButton::clicked, [=]() {
+        applyUiToGenai();
         genai->saveSettings(settings);
-        QMessageBox::information(this, tr("AI Settings"), tr("GenAI Copilot settings saved successfully!"));
+        QMessageBox::information(this, tr("AI Settings"), tr("Gemini Agent & GenAI Copilot settings saved successfully!"));
     });
 
     connect(btnTest, &QPushButton::clicked, [=]() {
-        genai->setBackendType(static_cast<GenAICopilot::BackendType>(comboBackend->currentData().toInt()));
-        genai->setEndpointUrl(editEndpoint->text().trimmed());
-        genai->setModelName(editModel->text().trimmed());
-        genai->setApiKey(editKey->text().trimmed());
+        applyUiToGenai();
         genai->testConnection();
     });
+
+    connect(btnResetMem, &QPushButton::clicked, this, &MainWindow::onAiResetClicked);
 
     connect(genai, &GenAICopilot::testConnectionResult, this, [this](bool success, const QString& msg) {
         if (success) {
@@ -2775,4 +3259,5 @@ void MainWindow::setupGenAISettings()
 
     sLayout->addWidget(aiGroup);
 }
+
 
