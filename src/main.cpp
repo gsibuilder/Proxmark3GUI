@@ -5,6 +5,8 @@
 #include <QTranslator>
 #include <QMessageBox>
 #include <QDir>
+#include <QFileInfo>
+#include <QStandardPaths>
 
 int main(int argc, char *argv[])
 {
@@ -20,6 +22,7 @@ int main(int argc, char *argv[])
     delete pluginDir;
 
     QApplication a(argc, argv);
+    a.setApplicationName("Proxmark3GUI");
 
     QIcon appIcon("/home/kali/.local/share/icons/hicolor/256x256/apps/proxmark3gui.png");
     if(appIcon.isNull()) {
@@ -29,9 +32,16 @@ int main(int argc, char *argv[])
         a.setWindowIcon(appIcon);
     }
 
-    QString iniPath = QFile::exists("/home/kali/Proxmark3GUI/GUIsettings.ini")
-                      ? "/home/kali/Proxmark3GUI/GUIsettings.ini"
-                      : (QCoreApplication::applicationDirPath() + "/GUIsettings.ini");
+    QString iniPath;
+    if (QFile::exists("/home/kali/Proxmark3GUI/GUIsettings.ini")) {
+        iniPath = "/home/kali/Proxmark3GUI/GUIsettings.ini";
+    } else if (QFileInfo(QCoreApplication::applicationDirPath()).isWritable()) {
+        iniPath = QCoreApplication::applicationDirPath() + "/GUIsettings.ini";
+    } else {
+        QString cfgDir = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
+        QDir().mkpath(cfgDir);
+        iniPath = cfgDir + "/GUIsettings.ini";
+    }
     QSettings* settings = new QSettings(iniPath, QSettings::IniFormat);
     settings->beginGroup("language");
     QString languageFile = settings->value("extPath").toString();

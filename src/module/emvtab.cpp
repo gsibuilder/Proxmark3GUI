@@ -488,7 +488,7 @@ void EMVTab::setupUI()
     connect(btnChargeOnline, &QPushButton::clicked, this, &EMVTab::onChargeOnlineClicked);
     gwFormLayout->addWidget(btnChargeOnline);
 
-    btnTapAndCharge = new QPushButton(tr("⚡ Live RF Tap & Charge ($)"), tabGateway);
+    btnTapAndCharge = new QPushButton(tr("⚡ Live RF Tap && Charge ($)"), tabGateway);
     btnTapAndCharge->setStyleSheet("background-color: #1b5e20; color: #b9f6ca; border: 1px solid #00e676; font-weight: bold; padding: 6px 12px; border-radius: 4px;");
     connect(btnTapAndCharge, &QPushButton::clicked, this, &EMVTab::onTapAndChargeGatewayClicked);
     gwFormLayout->addWidget(btnTapAndCharge);
@@ -637,8 +637,19 @@ void EMVTab::ensureGatewayServerRunning()
         } else {
             // Gateway not running yet — spawn it automatically if local
             if (!gatewayProcess || gatewayProcess->state() == QProcess::NotRunning) {
-                QString scriptPath = "/home/kali/Proxmark3GUI/src/online_gateway.py";
-                if (QFile::exists(scriptPath)) {
+                QStringList candidates;
+                candidates << (QCoreApplication::applicationDirPath() + "/online_gateway.py")
+                           << "/usr/lib/proxmark3gui/online_gateway.py"
+                           << "/usr/share/proxmark3gui/online_gateway.py"
+                           << "/home/kali/Proxmark3GUI/src/online_gateway.py";
+                QString scriptPath;
+                for (const QString &cand : candidates) {
+                    if (QFile::exists(cand)) {
+                        scriptPath = cand;
+                        break;
+                    }
+                }
+                if (!scriptPath.isEmpty()) {
                     if (!gatewayProcess) {
                         gatewayProcess = new QProcess(this);
                     }

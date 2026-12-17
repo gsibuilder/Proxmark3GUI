@@ -65,9 +65,16 @@ MainWindow::MainWindow(QWidget *parent):
         QDesktopServices::openUrl(QUrl("https://github.com/wh201906/Proxmark3GUI/releases"));
     });
 
-    QString iniPath = QFile::exists("/home/kali/Proxmark3GUI/GUIsettings.ini")
-                      ? "/home/kali/Proxmark3GUI/GUIsettings.ini"
-                      : (QCoreApplication::applicationDirPath() + "/GUIsettings.ini");
+    QString iniPath;
+    if (QFile::exists("/home/kali/Proxmark3GUI/GUIsettings.ini")) {
+        iniPath = "/home/kali/Proxmark3GUI/GUIsettings.ini";
+    } else if (QFileInfo(QCoreApplication::applicationDirPath()).isWritable()) {
+        iniPath = QCoreApplication::applicationDirPath() + "/GUIsettings.ini";
+    } else {
+        QString cfgDir = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
+        QDir().mkpath(cfgDir);
+        iniPath = cfgDir + "/GUIsettings.ini";
+    }
     settings = new QSettings(iniPath, QSettings::IniFormat);
     genai->loadSettings(settings);
     connect(genai, &GenAICopilot::responseReady, this, &MainWindow::onAiResponseReady);
@@ -2331,7 +2338,7 @@ void MainWindow::setupHardwareTab()
     contentLayout->setSpacing(12);
 
     // GroupBox 1: Antenna Resonance & Coil Voltages
-    hwTuneGroupBox = new QGroupBox(tr("Antenna Tuning & Peak Voltages (hw tune)"), scrollContent);
+    hwTuneGroupBox = new QGroupBox(tr("Antenna Tuning && Peak Voltages (hw tune)"), scrollContent);
     QVBoxLayout* tuneLayout = new QVBoxLayout(hwTuneGroupBox);
 
     QLabel* tuneDesc = new QLabel(tr("Antenna diagnostics measures LF (125 kHz) and HF (13.56 MHz) antenna resonance and coil peak voltages.<br>"
@@ -2387,7 +2394,7 @@ void MainWindow::setupHardwareTab()
     contentLayout->addWidget(hwTuneGroupBox);
 
     // GroupBox 2: Device & Firmware Information
-    hwDiagGroupBox = new QGroupBox(tr("Hardware & System Diagnostics"), scrollContent);
+    hwDiagGroupBox = new QGroupBox(tr("Hardware && System Diagnostics"), scrollContent);
     QVBoxLayout* diagLayout = new QVBoxLayout(hwDiagGroupBox);
 
     QHBoxLayout* diagButtons = new QHBoxLayout();
@@ -2410,7 +2417,7 @@ void MainWindow::setupHardwareTab()
     contentLayout->addWidget(hwDiagGroupBox);
 
     // GroupBox 3: Quick RFID Identification & Testing
-    hwCardGroupBox = new QGroupBox(tr("Quick RFID Card Detection & Helper Tools"), scrollContent);
+    hwCardGroupBox = new QGroupBox(tr("Quick RFID Card Detection && Helper Tools"), scrollContent);
     QVBoxLayout* cardLayout = new QVBoxLayout(hwCardGroupBox);
 
     QHBoxLayout* hfButtons = new QHBoxLayout();
@@ -2421,7 +2428,7 @@ void MainWindow::setupHardwareTab()
     });
     hfButtons->addWidget(btnHfSearch);
 
-    QPushButton* btn14aInfo = new QPushButton(tr("📋 Read 14A UID & Info (hf 14a info)"), hwCardGroupBox);
+    QPushButton* btn14aInfo = new QPushButton(tr("📋 Read 14A UID && Info (hf 14a info)"), hwCardGroupBox);
     connect(btn14aInfo, &QPushButton::clicked, [this]() {
         util->execCMD("hf 14a info");
         showConsoleDrawer();
@@ -2452,7 +2459,7 @@ void MainWindow::setupHardwareTab()
     lfButtons->addWidget(btnHidRead);
     cardLayout->addLayout(lfButtons);
 
-    QPushButton* btnHwAutoClone = new QPushButton(tr("🧬 Auto-Detect Card Type & Clone Wizard"), hwCardGroupBox);
+    QPushButton* btnHwAutoClone = new QPushButton(tr("🧬 Auto-Detect Card Type && Clone Wizard"), hwCardGroupBox);
     btnHwAutoClone->setStyleSheet("background-color: #1b5e20; border: 1px solid #00e676; color: #b9f6ca; font-weight: bold; padding: 6px 12px;");
     connect(btnHwAutoClone, &QPushButton::clicked, this, &MainWindow::onAutoTypeCloneClicked);
     cardLayout->addWidget(btnHwAutoClone);
@@ -2460,7 +2467,7 @@ void MainWindow::setupHardwareTab()
     contentLayout->addWidget(hwCardGroupBox);
 
     // GroupBox 4: AI Hardware & RF Diagnostics
-    QGroupBox* hwAiGroupBox = new QGroupBox(tr("🤖 AI Hardware & RF Diagnostics"), scrollContent);
+    QGroupBox* hwAiGroupBox = new QGroupBox(tr("🤖 AI Hardware && RF Diagnostics"), scrollContent);
     QHBoxLayout* hwAiLayout = new QHBoxLayout(hwAiGroupBox);
     hwAiLayout->setSpacing(8);
 
@@ -2490,7 +2497,7 @@ void MainWindow::setupHardwareTab()
     mainLayout->addWidget(scrollArea);
 
     int settingsIdx = ui->funcTab->indexOf(ui->settingsTab);
-    ui->funcTab->insertTab(settingsIdx >= 0 ? settingsIdx : ui->funcTab->count(), hwTab, tr("Hardware & Diagnostics"));
+    ui->funcTab->insertTab(settingsIdx >= 0 ? settingsIdx : ui->funcTab->count(), hwTab, tr("Hardware && Diagnostics"));
 }
 
 void MainWindow::setupModuleAIBars()
@@ -2516,7 +2523,7 @@ void MainWindow::setupModuleAIBars()
         });
         h->addWidget(btnMfAudit);
 
-        QPushButton* btnMfKeys = new QPushButton(tr("🗝️ AI Analyze Keys & Access Bits"), mfAiBar);
+        QPushButton* btnMfKeys = new QPushButton(tr("🗝️ AI Analyze Keys && Access Bits"), mfAiBar);
         btnMfKeys->setStyleSheet("background-color: #311b92; border: 1px solid #7c4dff; color: #ffffff; font-weight: bold; padding: 4px 10px;");
         connect(btnMfKeys, &QPushButton::clicked, this, [this]() {
             launchModuleAiAssist(
@@ -2558,7 +2565,7 @@ void MainWindow::setupModuleAIBars()
         });
         h->addWidget(btnLfIdentify);
 
-        QPushButton* btnLfTune = new QPushButton(tr("📡 AI Optimize LF Config & Tuning"), lfAiBar);
+        QPushButton* btnLfTune = new QPushButton(tr("📡 AI Optimize LF Config && Tuning"), lfAiBar);
         btnLfTune->setStyleSheet("background-color: #311b92; border: 1px solid #7c4dff; color: #ffffff; font-weight: bold; padding: 4px 10px;");
         connect(btnLfTune, &QPushButton::clicked, this, [this]() {
             launchModuleAiAssist(
@@ -4021,7 +4028,7 @@ void MainWindow::setupGenAISettings()
     QLayout* sLayout = ui->settingsTab->layout();
     if (!sLayout) return;
 
-    QGroupBox* aiGroup = new QGroupBox(tr("🤖 Gemini Agent & GenAI Copilot Configuration"), ui->settingsTab);
+    QGroupBox* aiGroup = new QGroupBox(tr("🤖 Gemini Agent && GenAI Copilot Configuration"), ui->settingsTab);
     QVBoxLayout* gLayout = new QVBoxLayout(aiGroup);
     gLayout->setSpacing(8);
 
@@ -4063,7 +4070,7 @@ void MainWindow::setupGenAISettings()
 
     // Agentic configuration row
     QHBoxLayout* rowAgent = new QHBoxLayout();
-    QCheckBox* chkAgentMode = new QCheckBox(tr("Enable Agentic Mode (Autonomous Tool & PM3 Execution)"), aiGroup);
+    QCheckBox* chkAgentMode = new QCheckBox(tr("Enable Agentic Mode (Autonomous Tool && PM3 Execution)"), aiGroup);
     chkAgentMode->setChecked(genai->agentMode());
     rowAgent->addWidget(chkAgentMode);
     rowAgent->addStretch(1);
