@@ -195,6 +195,7 @@ void MainWindow::initUI() // will be called by main.app
     dockInit();
     setupGenAISettings();
     ui->funcTab->setCurrentIndex(0);
+    resize(1400, 880);
 }
 
 // ******************** basic functions ********************
@@ -2168,6 +2169,9 @@ void MainWindow::setupTopToolbar()
         ui->horizontalLayout->insertWidget(pathIdx + 2, btnAutoDetectClient);
     }
 
+    ui->PM3_pathBox->setMaximumWidth(210);
+    ui->PM3_portBox->setMaximumWidth(130);
+
     quickStopTopBtn = new QPushButton(tr("🛑 STOP"), ui->centralwidget);
     quickStopTopBtn->setObjectName("quickStopTopBtn");
     quickStopTopBtn->setToolTip(tr("Abort current Proxmark3 command"));
@@ -2175,10 +2179,10 @@ void MainWindow::setupTopToolbar()
     connect(quickStopTopBtn, &QPushButton::clicked, this, &MainWindow::on_stopButton_clicked);
     ui->horizontalLayout->addWidget(quickStopTopBtn);
 
-    quickPullEmvBtn = new QPushButton(tr("⚡ Auto-Pull Card"), ui->centralwidget);
+    quickPullEmvBtn = new QPushButton(tr("⚡ Auto-Pull"), ui->centralwidget);
     quickPullEmvBtn->setObjectName("quickPullEmvBtn");
     quickPullEmvBtn->setToolTip(tr("Scan contactless smartcard and pull all EMV / payment data into the inspector"));
-    quickPullEmvBtn->setStyleSheet("background-color: #00838f; color: #ffffff; font-weight: bold; padding: 4px 10px; border-radius: 4px; border: 1px solid #00e5ff;");
+    quickPullEmvBtn->setStyleSheet("background-color: #00838f; color: #ffffff; font-weight: bold; padding: 4px 8px; border-radius: 4px; border: 1px solid #00e5ff;");
     quickPullEmvBtn->setEnabled(false);
     connect(quickPullEmvBtn, &QPushButton::clicked, [this]() {
         ui->funcTab->setCurrentWidget(emvTab);
@@ -2186,17 +2190,17 @@ void MainWindow::setupTopToolbar()
     });
     ui->horizontalLayout->addWidget(quickPullEmvBtn);
 
-    quickAutoTypeCloneBtn = new QPushButton(tr("🧬 Auto Type & Clone"), ui->centralwidget);
+    quickAutoTypeCloneBtn = new QPushButton(tr("🧬 Auto Type && Clone"), ui->centralwidget);
     quickAutoTypeCloneBtn->setObjectName("quickAutoTypeCloneBtn");
     quickAutoTypeCloneBtn->setToolTip(tr("Auto-detect HF/LF card type, select matching GUI profile, and guide safe cloning to a blank/magic tag"));
-    quickAutoTypeCloneBtn->setStyleSheet("background-color: #1b5e20; color: #b9f6ca; font-weight: bold; padding: 4px 10px; border-radius: 4px; border: 1px solid #00e676;");
+    quickAutoTypeCloneBtn->setStyleSheet("background-color: #1b5e20; color: #b9f6ca; font-weight: bold; padding: 4px 8px; border-radius: 4px; border: 1px solid #00e676;");
     connect(quickAutoTypeCloneBtn, &QPushButton::clicked, this, &MainWindow::onAutoTypeCloneClicked);
     ui->horizontalLayout->addWidget(quickAutoTypeCloneBtn);
 
     quickAiReconBtn = new QPushButton(tr("🤖 AI Recon"), ui->centralwidget);
     quickAiReconBtn->setObjectName("quickAiReconBtn");
     quickAiReconBtn->setToolTip(tr("Launch Gemini Agent autonomous card & hardware recon (Ctrl+K to open AI Agent)"));
-    quickAiReconBtn->setStyleSheet("background-color: #4a148c; color: #ffffff; font-weight: bold; padding: 4px 10px; border-radius: 4px; border: 1px solid #aa00ff;");
+    quickAiReconBtn->setStyleSheet("background-color: #4a148c; color: #ffffff; font-weight: bold; padding: 4px 8px; border-radius: 4px; border: 1px solid #aa00ff;");
     connect(quickAiReconBtn, &QPushButton::clicked, this, [this]() {
         launchModuleAiAssist(
             "Run a quick autonomous reconnaissance: check `get_pm3_status`, run `hf search` and `lf search` if connected, "

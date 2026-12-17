@@ -35,7 +35,7 @@ void T55xxTab::setupAiBar()
     lbl->setStyleSheet("color: #e040fb; border: none;");
     h->addWidget(lbl);
 
-    QPushButton *btnDetect = new QPushButton(tr("🔎 AI Detect & Decode Block 0"), aiBar);
+    QPushButton *btnDetect = new QPushButton(tr("🔎 AI Detect && Decode Block 0"), aiBar);
     btnDetect->setStyleSheet("background-color: #311b92; border: 1px solid #7c4dff; color: #ffffff; font-weight: bold; padding: 4px 10px;");
     connect(btnDetect, &QPushButton::clicked, this, [this]() {
         emit aiAssistRequested(

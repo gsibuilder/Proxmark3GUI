@@ -335,7 +335,7 @@ void EMVTab::setupUI()
     middleLayout->addWidget(cardFrame);
 
     // Right: Technical Parameters & RF Interface Box
-    QGroupBox *techBox = new QGroupBox(tr("Physical & Smartcard Interface Parameters"), this);
+    QGroupBox *techBox = new QGroupBox(tr("Physical && Smartcard Interface Parameters"), this);
     techBox->setStyleSheet("QGroupBox { font-weight: bold; }");
     QVBoxLayout *techLayout = new QVBoxLayout(techBox);
     techLayout->setSpacing(6);
@@ -417,7 +417,7 @@ void EMVTab::setupUI()
     treeTlv->setStyleSheet("QTreeWidget { font-family: monospace; font-size: 9pt; }");
     tlvLayout->addWidget(treeTlv);
 
-    subTabWidget->addTab(tabTlv, tr("📊 EMV TLV Data & Records"));
+    subTabWidget->addTab(tabTlv, tr("📊 EMV TLV Data && Records"));
 
     // Tab 2: Raw JSON Editor
     QWidget *tabJson = new QWidget();
