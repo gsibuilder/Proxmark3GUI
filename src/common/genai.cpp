@@ -277,6 +277,7 @@ void GenAICopilot::ask(const QString &userQuery, const QString &terminalContext)
     m_collectedToolResults.clear();
     m_pendingQuery = userQuery;
     m_pendingContext = terminalContext;
+    emit userPromptSubmitted(userQuery);
 
     if (m_backend == BACKEND_BUILTIN) {
         emit thinking(tr("Built-in RFID Expert analyzing query..."));
@@ -1091,6 +1092,8 @@ void GenAICopilot::submitToolResult(const QString &callId, const QString &toolNa
     }
 
     m_pendingToolCalls.removeFirst();
+
+    emit toolResultSubmitted(callId, toolName, result);
 
     CollectedToolResult entry;
     entry.callId = callId;

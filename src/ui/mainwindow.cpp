@@ -100,8 +100,16 @@ MainWindow::MainWindow(QWidget *parent):
     }
 
     emvTab = new EMVTab(util, this);
+    agentTab = new AgentTab(genai, settings, this);
+    connect(agentTab, &AgentTab::runPromptRequested, this, &MainWindow::onAgentTabPromptRequested);
+    connect(agentTab, &AgentTab::runPm3CommandRequested, this, &MainWindow::onAgentTabRunPm3Command);
+    connect(agentTab, &AgentTab::stopAgentRequested, this, &MainWindow::onAiStopClicked);
+    connect(agentTab, &AgentTab::resetAgentRequested, this, &MainWindow::onAiResetClicked);
+    connect(agentTab, &AgentTab::toolApprovalDecided, this, &MainWindow::onAgentTabApprovalDecided);
+
     ui->funcTab->insertTab(0, emvTab, tr("EMV Smartcard"));
-    ui->funcTab->insertTab(3, t55xxTab, tr("T55xx"));
+    ui->funcTab->insertTab(1, agentTab, tr("🤖 AI Agent"));
+    ui->funcTab->insertTab(4, t55xxTab, tr("T55xx"));
 
     keyEventFilter = new MyEventFilter(QEvent::KeyPress);
     resizeEventFilter = new MyEventFilter(QEvent::Resize);
@@ -354,6 +362,7 @@ void MainWindow::onPM3StateChanged(bool st, const QString& info)
     pm3state = st;
     setState(st);
     updateConnectionBadge(st, info);
+    if (agentTab) agentTab->setPm3Connected(st, info);
     if(st == true)
     {
         portSearchTimer->stop();
@@ -2407,7 +2416,8 @@ void MainWindow::setupHardwareTab()
     scrollArea->setWidget(scrollContent);
     mainLayout->addWidget(scrollArea);
 
-    ui->funcTab->insertTab(4, hwTab, tr("Hardware & Diagnostics"));
+    int settingsIdx = ui->funcTab->indexOf(ui->settingsTab);
+    ui->funcTab->insertTab(settingsIdx >= 0 ? settingsIdx : ui->funcTab->count(), hwTab, tr("Hardware & Diagnostics"));
 }
 
 void MainWindow::updateConnectionBadge(bool connected, const QString& info)
@@ -2705,6 +2715,12 @@ void MainWindow::onAiStopClicked()
         m_agentPendingCommand.clear();
         m_agentCapturedOutput.clear();
     }
+    m_pendingApprovalCallId.clear();
+    m_pendingApprovalToolName.clear();
+    m_pendingApprovalArgs = QJsonObject();
+    if (agentTab) {
+        agentTab->clearPendingApproval();
+    }
     genai->stopAgent();
 }
 
@@ -2712,6 +2728,88 @@ void MainWindow::onAiResetClicked()
 {
     showConsoleDrawer();
     genai->clearHistory();
+}
+
+void MainWindow::onAgentTabPromptRequested(const QString &query, bool includeConsoleContext)
+{
+    showConsoleDrawer();
+    refreshCMD("agent " + query);
+    refreshOutput(QString("\n[🤖 Gemini Agent] %1\n").arg(query));
+    QString context = includeConsoleContext ? ui->Raw_outputEdit->toPlainText().right(2000) : QString();
+    genai->ask(query, context);
+}
+
+void MainWindow::onAgentTabRunPm3Command(const QString &command)
+{
+    QString cmd = command.trimmed();
+    if (cmd.isEmpty()) return;
+    showConsoleDrawer();
+    refreshCMD(cmd);
+    if (!pm3state) {
+        refreshOutput(QString("[⚠️ Gemini Agent] Proxmark3 is not connected; placed command in input bar: %1\n").arg(cmd));
+        ui->Raw_CMDEdit->setText(cmd);
+        ui->Raw_CMDEdit->setFocus();
+        return;
+    }
+    util->execCMD(cmd);
+}
+
+void MainWindow::onAgentTabApprovalDecided(const QString &callId, bool approved)
+{
+    if (m_pendingApprovalCallId.isEmpty() || m_pendingApprovalCallId != callId) {
+        return;
+    }
+
+    QString toolName = m_pendingApprovalToolName;
+    QJsonObject args = m_pendingApprovalArgs;
+    m_pendingApprovalCallId.clear();
+    m_pendingApprovalToolName.clear();
+    m_pendingApprovalArgs = QJsonObject();
+
+    if (!approved) {
+        QString cmd = args["command"].toString().trimmed();
+        refreshOutput(QString("[⚠️ Gemini Agent] Command denied by user: %1\n").arg(cmd));
+        QJsonObject res;
+        res["ok"] = false;
+        res["approved"] = false;
+        res["command"] = cmd;
+        res["error"] = "User denied permission to execute this command.";
+        genai->submitToolResult(callId, toolName, res);
+        return;
+    }
+
+    executeApprovedPm3Command(callId, toolName, args);
+}
+
+void MainWindow::executeApprovedPm3Command(const QString &callId, const QString &toolName, const QJsonObject &arguments)
+{
+    QString cmd = arguments["command"].toString().trimmed();
+    int timeoutMs = arguments.contains("timeout_ms") ? arguments["timeout_ms"].toInt(4000) : 4000;
+    if (timeoutMs < 1500) timeoutMs = 1500;
+    if (timeoutMs > 30000) timeoutMs = 30000;
+
+    if (!pm3state) {
+        QJsonObject res;
+        res["ok"] = false;
+        res["connected"] = false;
+        res["command"] = cmd;
+        res["error"] = "Proxmark3 client disconnected before command could execute.";
+        genai->submitToolResult(callId, toolName, res);
+        return;
+    }
+
+    m_agentCmdActive = true;
+    m_agentPendingCallId = callId;
+    m_agentPendingToolName = toolName;
+    m_agentPendingCommand = cmd;
+    m_agentCapturedOutput.clear();
+    m_agentIdleTimeoutMs = qMin(timeoutMs, 4000);
+
+    refreshCMD(cmd);
+    util->execCMD(cmd);
+
+    m_agentCmdIdleTimer->start(m_agentIdleTimeoutMs);
+    m_agentCmdHardTimer->start(qMax(timeoutMs * 2, 10000));
 }
 
 void MainWindow::onAiAgentLog(const QString &message)
@@ -2969,9 +3067,6 @@ void MainWindow::onAiToolCallRequested(const QString &callId, const QString &too
     if (toolName == "run_pm3_command") {
         QString cmd = arguments["command"].toString().trimmed();
         QString reason = arguments["reason"].toString().trimmed();
-        int timeoutMs = arguments.contains("timeout_ms") ? arguments["timeout_ms"].toInt(4000) : 4000;
-        if (timeoutMs < 1500) timeoutMs = 1500;
-        if (timeoutMs > 30000) timeoutMs = 30000;
 
         if (cmd.isEmpty()) {
             QJsonObject res;
@@ -2992,6 +3087,15 @@ void MainWindow::onAiToolCallRequested(const QString &callId, const QString &too
         }
 
         if (requiresApproval) {
+            if (agentTab) {
+                m_pendingApprovalCallId = callId;
+                m_pendingApprovalToolName = toolName;
+                m_pendingApprovalArgs = arguments;
+                ui->funcTab->setCurrentWidget(agentTab);
+                agentTab->requestToolApproval(callId, toolName, arguments);
+                return;
+            }
+
             QString promptText = tr("Gemini Agent requests permission to run this Proxmark3 command:\n\n"
                                     "Command:  %1\n%2\n"
                                     "This command may write, modify, clone, or run an attack against a card/device.\n"
@@ -3017,18 +3121,7 @@ void MainWindow::onAiToolCallRequested(const QString &callId, const QString &too
             }
         }
 
-        m_agentCmdActive = true;
-        m_agentPendingCallId = callId;
-        m_agentPendingToolName = toolName;
-        m_agentPendingCommand = cmd;
-        m_agentCapturedOutput.clear();
-        m_agentIdleTimeoutMs = qMin(timeoutMs, 4000);
-
-        refreshCMD(cmd);
-        util->execCMD(cmd);
-
-        m_agentCmdIdleTimer->start(m_agentIdleTimeoutMs);
-        m_agentCmdHardTimer->start(qMax(timeoutMs * 2, 10000));
+        executeApprovedPm3Command(callId, toolName, arguments);
         return;
     }
 
@@ -3234,6 +3327,9 @@ void MainWindow::setupGenAISettings()
         genai->setAgentMode(chkAgentMode->isChecked());
         genai->setApprovalPolicy(static_cast<GenAICopilot::ApprovalPolicy>(comboPolicy->currentData().toInt()));
         genai->setMaxAgentSteps(spinMaxSteps->value());
+        if (agentTab) {
+            agentTab->syncFromCopilot();
+        }
     };
 
     connect(btnSave, &QPushButton::clicked, [=]() {

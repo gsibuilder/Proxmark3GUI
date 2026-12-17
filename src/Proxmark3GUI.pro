@@ -25,11 +25,12 @@ SOURCES += \
     module/mifare.cpp \
     module/t55xxtab.cpp \
     module/emvtab.cpp \
+    module/agenttab.cpp \
     ui/mf_trailerdecoderdialog.cpp \
     ui/mf_sim_simdialog.cpp \
     ui/mf_uid_parameterdialog.cpp \
     ui/mainwindow.cpp \
-    ui/mf_attack_hardnesteddialog.cpp \
+    ui/mf_attack_hardnesteddialog.cpp
 
 HEADERS += \
     common/genai.h \
@@ -40,6 +41,7 @@ HEADERS += \
     module/mifare.h \
     module/t55xxtab.h \
     module/emvtab.h \
+    module/agenttab.h \
     ui/mf_trailerdecoderdialog.h \
     ui/mf_sim_simdialog.h \
     ui/mf_uid_parameterdialog.h \

@@ -40,6 +40,7 @@
 #include "module/lf.h"
 #include "module/t55xxtab.h"
 #include "module/emvtab.h"
+#include "module/agenttab.h"
 #include "common/util.h"
 #include "ui/mf_trailerdecoderdialog.h"
 
@@ -77,6 +78,9 @@ public slots:
     void onAiExplainClicked();
     void onAiStopClicked();
     void onAiResetClicked();
+    void onAgentTabPromptRequested(const QString &query, bool includeConsoleContext);
+    void onAgentTabRunPm3Command(const QString &command);
+    void onAgentTabApprovalDecided(const QString &callId, bool approved);
     void onAiResponseReady(const QString &response, const QStringList &suggestedCommands);
     void onAiThinking(const QString &statusMsg);
     void onAiAgentLog(const QString &message);
@@ -285,6 +289,7 @@ private:
 
     T55xxTab* t55xxTab;
     EMVTab* emvTab;
+    AgentTab* agentTab;
     Mifare* mifare;
     LF* lf;
     Util* util;
@@ -313,7 +318,7 @@ private:
 
     GenAICopilot* genai;
 
-    // Agentic PM3 command capture state
+    // Agentic PM3 command capture & inline approval state
     bool m_agentCmdActive;
     QString m_agentPendingCallId;
     QString m_agentPendingToolName;
@@ -322,6 +327,9 @@ private:
     int m_agentIdleTimeoutMs;
     QTimer* m_agentCmdIdleTimer;
     QTimer* m_agentCmdHardTimer;
+    QString m_pendingApprovalCallId;
+    QString m_pendingApprovalToolName;
+    QJsonObject m_pendingApprovalArgs;
 
     // Top Bar & Quick Actions
     QLabel* connectStatusBadge;
@@ -346,6 +354,7 @@ private:
     void setupTopToolbar();
     void setupHardwareTab();
     void setupGenAISettings();
+    void executeApprovedPm3Command(const QString &callId, const QString &toolName, const QJsonObject &arguments);
     void updateConnectionBadge(bool connected, const QString& info = "");
 
     void signalInit();

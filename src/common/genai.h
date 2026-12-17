@@ -79,6 +79,8 @@ signals:
     void errorOccurred(const QString &error);
     void testConnectionResult(bool success, const QString &message);
     void toolCallRequested(const QString &callId, const QString &toolName, const QJsonObject &arguments, bool requiresApproval);
+    void toolResultSubmitted(const QString &callId, const QString &toolName, const QJsonObject &result);
+    void userPromptSubmitted(const QString &query);
     void agentLog(const QString &message);
     void agentStateChanged(bool running);
 
