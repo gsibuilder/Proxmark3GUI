@@ -74,6 +74,7 @@ public slots:
     void onQuickTuneClicked();
     void onQuickVersionClicked();
     void onQuickStatusClicked();
+    void onAutoTypeCloneClicked();
     void onAiAskClicked();
     void onAiExplainClicked();
     void onAiStopClicked();
@@ -339,6 +340,7 @@ private:
     QPushButton* btnAutoDetectClient;
     QPushButton* quickStopTopBtn;
     QPushButton* quickPullEmvBtn;
+    QPushButton* quickAutoTypeCloneBtn;
     QPushButton* quickAiReconBtn;
 
     // Hardware Tab

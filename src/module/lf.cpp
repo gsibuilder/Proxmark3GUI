@@ -1,4 +1,4 @@
-﻿#include "lf.h"
+#include "lf.h"
 #include <QJsonArray>
 
 const LF::LFConfig LF::defaultLFConfig;
@@ -86,11 +86,7 @@ void LF::getLFConfig()
     reMatch = QRegularExpression(config["field end"].toString(), QRegularExpression::MultilineOption).match(result, start);
     end = reMatch.hasMatch() ? reMatch.capturedStart() : result.length();
     result = result.mid(start, end - start);
-#if (QT_VERSION <= QT_VERSION_CHECK(5,14,0))
-    resultList = result.split("\n", QString::SkipEmptyParts);
-#else
     resultList = result.split("\n", Qt::SkipEmptyParts);
-#endif
     qDebug() << "LF CONFIG GET\n" << resultList;
     for(auto it = resultList.begin(); it != resultList.end(); it++)
     {

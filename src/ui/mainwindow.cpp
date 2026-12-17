@@ -26,6 +26,7 @@ MainWindow::MainWindow(QWidget *parent):
     btnAutoDetectClient = nullptr;
     quickStopTopBtn = nullptr;
     quickPullEmvBtn = nullptr;
+    quickAutoTypeCloneBtn = nullptr;
     quickAiReconBtn = nullptr;
 
     hwTab = nullptr;
@@ -68,7 +69,6 @@ MainWindow::MainWindow(QWidget *parent):
                       ? "/home/kali/Proxmark3GUI/GUIsettings.ini"
                       : (QCoreApplication::applicationDirPath() + "/GUIsettings.ini");
     settings = new QSettings(iniPath, QSettings::IniFormat);
-    settings->setIniCodec("UTF-8");
     genai->loadSettings(settings);
     connect(genai, &GenAICopilot::responseReady, this, &MainWindow::onAiResponseReady);
     connect(genai, &GenAICopilot::thinking, this, &MainWindow::onAiThinking);
@@ -332,11 +332,7 @@ void MainWindow::on_PM3_connectButton_clicked()
 #endif
         envSetProcess.waitForReadyRead(10000);
         QString envSetResult = QString(envSetProcess.readAll());
-#if (QT_VERSION <= QT_VERSION_CHECK(5,14,0))
-        clientEnv = envSetResult.split("\n", QString::SkipEmptyParts);
-#else
         clientEnv = envSetResult.split("\n", Qt::SkipEmptyParts);
-#endif
         if(clientEnv.size() > 2) // the first element is "set" and the last element is the current path
         {
             clientEnv.removeFirst();
@@ -466,7 +462,7 @@ void MainWindow::refreshOutput(const QString& output)
         line.remove(ansiRegex);
 
         QTextCharFormat fmt;
-        fmt.setFontFamily(ui->Raw_outputEdit->font().family());
+        fmt.setFontFamilies(QStringList{ui->Raw_outputEdit->font().family()});
         fmt.setFontPointSize(ui->Raw_outputEdit->font().pointSize());
 
         QString trimmed = line.trimmed();
@@ -1213,7 +1209,7 @@ void MainWindow::on_MF_Sniff_loadButton_clicked() // use a tmp file to support c
     qDebug() << filename;
     if(filename != "")
     {
-        QString tmpFile = "tmp" + QString::number(QDateTime::currentDateTimeUtc().toTime_t()) + defaultExtension;
+        QString tmpFile = "tmp" + QString::number(QDateTime::currentSecsSinceEpoch()) + defaultExtension;
         if(QFile::copy(filename, clientTracePath.absolutePath() + "/" + tmpFile))
         {
             mifare->loadSniff(tmpFile);
@@ -1250,7 +1246,7 @@ void MainWindow::on_MF_Sniff_saveButton_clicked()
     qDebug() << filename;
     if(filename != "")
     {
-        QString tmpFile = "tmp" + QString::number(QDateTime::currentDateTimeUtc().toTime_t()) + defaultExtension;
+        QString tmpFile = "tmp" + QString::number(QDateTime::currentSecsSinceEpoch()) + defaultExtension;
         mifare->saveSniff(tmpFile);
         for(int i = 0; i < 100; i++)
         {
@@ -2190,6 +2186,13 @@ void MainWindow::setupTopToolbar()
     });
     ui->horizontalLayout->addWidget(quickPullEmvBtn);
 
+    quickAutoTypeCloneBtn = new QPushButton(tr("🧬 Auto Type & Clone"), ui->centralwidget);
+    quickAutoTypeCloneBtn->setObjectName("quickAutoTypeCloneBtn");
+    quickAutoTypeCloneBtn->setToolTip(tr("Auto-detect HF/LF card type, select matching GUI profile, and guide safe cloning to a blank/magic tag"));
+    quickAutoTypeCloneBtn->setStyleSheet("background-color: #1b5e20; color: #b9f6ca; font-weight: bold; padding: 4px 10px; border-radius: 4px; border: 1px solid #00e676;");
+    connect(quickAutoTypeCloneBtn, &QPushButton::clicked, this, &MainWindow::onAutoTypeCloneClicked);
+    ui->horizontalLayout->addWidget(quickAutoTypeCloneBtn);
+
     quickAiReconBtn = new QPushButton(tr("🤖 AI Recon"), ui->centralwidget);
     quickAiReconBtn->setObjectName("quickAiReconBtn");
     quickAiReconBtn->setToolTip(tr("Launch Gemini Agent autonomous card & hardware recon (Ctrl+K to open AI Agent)"));
@@ -2445,6 +2448,11 @@ void MainWindow::setupHardwareTab()
     lfButtons->addWidget(btnHidRead);
     cardLayout->addLayout(lfButtons);
 
+    QPushButton* btnHwAutoClone = new QPushButton(tr("🧬 Auto-Detect Card Type & Clone Wizard"), hwCardGroupBox);
+    btnHwAutoClone->setStyleSheet("background-color: #1b5e20; border: 1px solid #00e676; color: #b9f6ca; font-weight: bold; padding: 6px 12px;");
+    connect(btnHwAutoClone, &QPushButton::clicked, this, &MainWindow::onAutoTypeCloneClicked);
+    cardLayout->addWidget(btnHwAutoClone);
+
     contentLayout->addWidget(hwCardGroupBox);
 
     // GroupBox 4: AI Hardware & RF Diagnostics
@@ -2688,6 +2696,398 @@ void MainWindow::onQuickStatusClicked()
 {
     util->execCMD("hw status");
     showConsoleDrawer();
+}
+
+void MainWindow::onAutoTypeCloneClicked()
+{
+    showConsoleDrawer();
+
+    if (!pm3state) {
+        QMessageBox msg(this);
+        msg.setWindowTitle(tr("Auto Type & Clone"));
+        msg.setIcon(QMessageBox::Information);
+        msg.setText(tr("Proxmark3 is not connected."));
+        msg.setInformativeText(tr("Connect your Proxmark3 device to automatically detect a card's type and clone it, or ask Gemini Agent to plan a cloning workflow."));
+        QPushButton *btnAskAi = msg.addButton(tr("🤖 Ask Gemini Agent"), QMessageBox::ActionRole);
+        msg.addButton(QMessageBox::Ok);
+        msg.exec();
+        if (msg.clickedButton() == btnAskAi) {
+            launchModuleAiAssist("Help me plan an RFID/NFC card identification and cloning workflow (Mifare Classic, Ultralight/NTAG, EM410x, HID Prox, or T5577).");
+        }
+        return;
+    }
+
+    setStatusBar(programStatusBar, tr("Auto-detecting HF/LF card type..."));
+    refreshOutput("\n[+] 🧬 Auto Type & Clone: Scanning HF (13.56 MHz) antenna...\n");
+    QString rawHf = util->execCMDWithOutput("hf search", Util::ReturnTrigger(3500));
+
+    static QRegularExpression ansiRegex("\x1B\\[[0-9;]*[a-zA-Z]");
+    QString hfOut = rawHf;
+    hfOut.remove(ansiRegex);
+
+    bool foundHf = hfOut.contains("UID:", Qt::CaseInsensitive) ||
+                   hfOut.contains("Valid ISO 14443", Qt::CaseInsensitive) ||
+                   hfOut.contains("Valid ISO 15693", Qt::CaseInsensitive) ||
+                   hfOut.contains("MIFARE", Qt::CaseInsensitive) ||
+                   hfOut.contains("NTAG", Qt::CaseInsensitive) ||
+                   hfOut.contains("iCLASS", Qt::CaseInsensitive);
+
+    QString lfOut;
+    bool foundLf = false;
+    if (!foundHf) {
+        refreshOutput("[+] 🧬 Auto Type & Clone: No HF tag found. Scanning LF (125 kHz) antenna...\n");
+        QString rawLf = util->execCMDWithOutput("lf search", Util::ReturnTrigger(4500));
+        lfOut = rawLf;
+        lfOut.remove(ansiRegex);
+        foundLf = lfOut.contains("Valid ", Qt::CaseInsensitive) ||
+                  lfOut.contains("EM410x", Qt::CaseInsensitive) ||
+                  lfOut.contains("HID", Qt::CaseInsensitive) ||
+                  lfOut.contains("Indala", Qt::CaseInsensitive) ||
+                  lfOut.contains("AWID", Qt::CaseInsensitive) ||
+                  lfOut.contains("IO Prox", Qt::CaseInsensitive) ||
+                  lfOut.contains("Viking", Qt::CaseInsensitive) ||
+                  lfOut.contains("T55x", Qt::CaseInsensitive);
+    }
+
+    QString detectedFreq;
+    QString detectedType;
+    QString detectedId;
+    QString detectedAtqa;
+    QString detectedSak;
+    QString targetHint;
+    QString fullScanOutput = foundHf ? hfOut : lfOut;
+
+    struct CloneOption {
+        QString label;
+        QString command;
+        bool swapBeforeRun;
+        bool isFullMifareAutopwnClone;
+    };
+    QList<CloneOption> options;
+
+    if (foundHf) {
+        detectedFreq = "HF (13.56 MHz)";
+        QRegularExpression uidRe("UID\\s*:\\s*([0-9A-Fa-f\\s]{8,30})");
+        QRegularExpression atqaRe("ATQA\\s*:\\s*([0-9A-Fa-f\\s]{4,6})");
+        QRegularExpression sakRe("SAK\\s*:\\s*([0-9A-Fa-f]{2})");
+
+        QRegularExpressionMatch uidM = uidRe.match(hfOut);
+        if (uidM.hasMatch()) {
+            detectedId = uidM.captured(1).remove(QRegularExpression("\\s+")).toUpper();
+        }
+        QRegularExpressionMatch atqaM = atqaRe.match(hfOut);
+        if (atqaM.hasMatch()) {
+            detectedAtqa = atqaM.captured(1).remove(QRegularExpression("\\s+")).toUpper();
+        }
+        QRegularExpressionMatch sakM = sakRe.match(hfOut);
+        if (sakM.hasMatch()) {
+            detectedSak = sakM.captured(1).toUpper();
+        }
+
+        // Auto-select Mifare card type & switch GUI tab
+        int mfTypeId = -1;
+        if (hfOut.contains("MIFARE Mini", Qt::CaseInsensitive) || detectedSak == "09") {
+            detectedType = "MIFARE Classic Mini (320B)";
+            mfTypeId = 0;
+        } else if (hfOut.contains("MIFARE Classic 4K", Qt::CaseInsensitive) || detectedSak == "18") {
+            detectedType = "MIFARE Classic 4K";
+            mfTypeId = 4;
+        } else if (hfOut.contains("MIFARE Classic 2K", Qt::CaseInsensitive)) {
+            detectedType = "MIFARE Classic 2K";
+            mfTypeId = 2;
+        } else if (hfOut.contains("MIFARE Classic", Qt::CaseInsensitive) || detectedSak == "08") {
+            detectedType = "MIFARE Classic 1K";
+            mfTypeId = 1;
+        } else if (hfOut.contains("NTAG", Qt::CaseInsensitive) || hfOut.contains("Ultralight", Qt::CaseInsensitive) || detectedSak == "00") {
+            detectedType = "MIFARE Ultralight / NTAG";
+        } else if (detectedSak == "20" || hfOut.contains("EMV", Qt::CaseInsensitive) || hfOut.contains("ISO 14443-4", Qt::CaseInsensitive)) {
+            detectedType = "ISO 14443-4 / EMV Smartcard";
+        } else {
+            detectedType = "HF ISO 14443-A / Generic HF Tag";
+        }
+
+        if (mfTypeId != -1) {
+            if (MFCardTypeBtnGroup && MFCardTypeBtnGroup->button(mfTypeId)) {
+                MFCardTypeBtnGroup->blockSignals(true);
+                MFCardTypeBtnGroup->button(mfTypeId)->setChecked(true);
+                MFCardTypeBtnGroup->blockSignals(false);
+            }
+            mifare->setCardType(mfTypeId);
+            MF_widgetReset();
+            ui->funcTab->setCurrentWidget(ui->mifareTab);
+            targetHint = tr("Chinese Magic Card (Gen1a / Gen2)");
+
+            QString sizeFlag = (mfTypeId == 0) ? "--mini" : (mfTypeId == 2) ? "--2k" : (mfTypeId == 4) ? "--4k" : "--1k";
+            options.append({
+                tr("Full Clone: Auto-Pwn source + Cload dump to Magic Gen1a"),
+                QString("hf mf autopwn %1").arg(sizeFlag),
+                false,
+                true
+            });
+            if (!detectedId.isEmpty()) {
+                QString csetCmd = QString("hf mf csetuid -u %1").arg(detectedId);
+                if (!detectedAtqa.isEmpty()) csetCmd += QString(" -a %1").arg(detectedAtqa);
+                if (!detectedSak.isEmpty()) csetCmd += QString(" -s %1").arg(detectedSak);
+                options.append({
+                    tr("UID-Only Clone to Magic Gen1a (csetuid)"),
+                    csetCmd,
+                    true,
+                    false
+                });
+            }
+            options.append({
+                tr("Auto-Pwn & Dump Source Only (no write)"),
+                QString("hf mf autopwn %1").arg(sizeFlag),
+                false,
+                false
+            });
+        } else if (detectedType.contains("Ultralight")) {
+            targetHint = tr("Magic Ultralight / NTAG21x");
+            options.append({tr("Dump Source Ultralight / NTAG Memory"), "hf mfu dump", false, false});
+            if (!detectedId.isEmpty()) {
+                options.append({tr("Set UID on Magic Ultralight (csetuid)"), QString("hf mfu csetuid -u %1").arg(detectedId), true, false});
+            }
+        } else if (detectedType.contains("EMV")) {
+            ui->funcTab->setCurrentWidget(emvTab);
+            targetHint = tr("EMV Smartcard (Cryptographic — inspect/simulate instead of raw UID clone)");
+            options.append({tr("Inspect EMV Card (hf emv scan -at)"), "hf emv scan -at", false, false});
+            if (!detectedId.isEmpty()) {
+                options.append({tr("Simulate ISO14443-A UID (hf 14a sim)"), QString("hf 14a sim -t 1 -u %1").arg(detectedId), false, false});
+            }
+        } else if (!detectedId.isEmpty()) {
+            targetHint = tr("Compatible Magic 14A Card");
+            options.append({tr("Simulate UID (hf 14a sim)"), QString("hf 14a sim -t 1 -u %1").arg(detectedId), false, false});
+        }
+    } else if (foundLf) {
+        detectedFreq = "LF (125 kHz)";
+        targetHint = tr("Blank Writable T5577 / Q5 (T5555)");
+
+        if (lfOut.contains("EM410x", Qt::CaseInsensitive)) {
+            detectedType = "EM410x (125 kHz)";
+            QRegularExpression emRe("(?:ID|EM 410x ID)\\s*[:=]?\\s*([0-9A-Fa-f]{10})", QRegularExpression::CaseInsensitiveOption);
+            QRegularExpressionMatch m = emRe.match(lfOut);
+            detectedId = m.hasMatch() ? m.captured(1).toUpper() : QString();
+            if (!detectedId.isEmpty() && t55xxTab) {
+                t55xxTab->setEm410xId(detectedId);
+                t55xxTab->setTargetChip("t55x7");
+                ui->funcTab->setCurrentWidget(t55xxTab);
+                options.append({tr("Clone EM410x to T5577"), QString("lf em 410x clone --id %1").arg(detectedId), true, false});
+                options.append({tr("Clone EM410x to Q5 / T5555"), QString("lf em 410x clone --id %1 --q5").arg(detectedId), true, false});
+            }
+        } else if (lfOut.contains("HID", Qt::CaseInsensitive)) {
+            detectedType = "HID Prox (125 kHz)";
+            QRegularExpression rawRe("raw\\s*[:=]?\\s*([0-9A-Fa-f]{8,24})", QRegularExpression::CaseInsensitiveOption);
+            QRegularExpressionMatch m = rawRe.match(lfOut);
+            detectedId = m.hasMatch() ? m.captured(1).toUpper() : QString();
+            ui->funcTab->setCurrentWidget(t55xxTab);
+            if (!detectedId.isEmpty()) {
+                options.append({tr("Clone HID Prox to T5577"), QString("lf hid clone -r %1").arg(detectedId), true, false});
+                options.append({tr("Clone HID Prox to Q5 / T5555"), QString("lf hid clone -r %1 --q5").arg(detectedId), true, false});
+            }
+        } else if (lfOut.contains("Indala", Qt::CaseInsensitive)) {
+            detectedType = "Indala (125 kHz)";
+            QRegularExpression rawRe("raw\\s*[:=]?\\s*([0-9A-Fa-f]{16,56})", QRegularExpression::CaseInsensitiveOption);
+            QRegularExpressionMatch m = rawRe.match(lfOut);
+            detectedId = m.hasMatch() ? m.captured(1).toUpper() : QString();
+            if (!detectedId.isEmpty()) {
+                options.append({tr("Clone Indala to T5577"), QString("lf indala clone -r %1").arg(detectedId), true, false});
+            }
+        } else if (lfOut.contains("Viking", Qt::CaseInsensitive)) {
+            detectedType = "Viking (125 kHz)";
+            QRegularExpression idRe("ID\\s*[:=]?\\s*([0-9A-Fa-f]{8})", QRegularExpression::CaseInsensitiveOption);
+            QRegularExpressionMatch m = idRe.match(lfOut);
+            detectedId = m.hasMatch() ? m.captured(1).toUpper() : QString();
+            if (!detectedId.isEmpty()) {
+                options.append({tr("Clone Viking to T5577"), QString("lf viking clone --id %1").arg(detectedId), true, false});
+            }
+        } else if (lfOut.contains("T55x", Qt::CaseInsensitive)) {
+            detectedType = "T55xx Writable Tag (Blank / Configured)";
+            ui->funcTab->setCurrentWidget(t55xxTab);
+            options.append({tr("Inspect T55xx Info (lf t55xx info)"), "lf t55xx info", false, false});
+        } else {
+            detectedType = "LF 125 kHz Tag";
+        }
+    }
+
+    setStatusBar(programStatusBar, tr("Auto-detect complete"));
+
+    if (!foundHf && !foundLf) {
+        QMessageBox msg(this);
+        msg.setWindowTitle(tr("Auto Type & Clone — No Tag Detected"));
+        msg.setIcon(QMessageBox::Warning);
+        msg.setText(tr("No HF (13.56 MHz) or LF (125 kHz) tag was detected on the Proxmark3 antenna."));
+        msg.setInformativeText(tr("Make sure the card is centered on the correct coil and try again, or ask Gemini Agent to run antenna tuning diagnostics."));
+        QPushButton *btnAi = msg.addButton(tr("🤖 Diagnose with Gemini"), QMessageBox::ActionRole);
+        msg.addButton(QMessageBox::Ok);
+        msg.exec();
+        if (msg.clickedButton() == btnAi) {
+            launchModuleAiAssist("Auto Type & Clone found no tag on HF or LF. Run `hw tune` and `hw status` to check antenna health and help troubleshoot.");
+        }
+        return;
+    }
+
+    // Phase 2: Interactive Auto Type & Clone Wizard Dialog
+    QDialog dlg(this);
+    dlg.setWindowTitle(tr("🧬 Auto Type & Clone"));
+    dlg.setMinimumWidth(540);
+    QVBoxLayout *v = new QVBoxLayout(&dlg);
+    v->setSpacing(10);
+
+    QString summaryHtml = QString(
+        "<div style='background:#14151c; border:1px solid #00e676; border-radius:6px; padding:10px;'>"
+        "<div style='color:#00e676; font-weight:bold; font-size:11pt; margin-bottom:4px;'>✓ Detected: %1</div>"
+        "<div style='color:#cfd8dc;'><b>Frequency:</b> %2</div>"
+        "%3%4%5"
+        "<div style='color:#80d8ff; margin-top:4px;'><b>Recommended Target:</b> %6</div>"
+        "</div>"
+    ).arg(
+        detectedType.toHtmlEscaped(),
+        detectedFreq.toHtmlEscaped(),
+        detectedId.isEmpty() ? "" : QString("<div style='color:#ffffff;'><b>UID / Tag ID:</b> <code>%1</code></div>").arg(detectedId.toHtmlEscaped()),
+        detectedAtqa.isEmpty() ? "" : QString("<div style='color:#cfd8dc;'><b>ATQA / SAK:</b> <code>%1</code> / <code>%2</code></div>").arg(detectedAtqa.toHtmlEscaped(), detectedSak.toHtmlEscaped()),
+        "",
+        targetHint.isEmpty() ? tr("Compatible writable tag") : targetHint.toHtmlEscaped()
+    );
+
+    QLabel *lblSummary = new QLabel(summaryHtml, &dlg);
+    lblSummary->setTextFormat(Qt::RichText);
+    lblSummary->setWordWrap(true);
+    v->addWidget(lblSummary);
+
+    QLabel *lblMode = new QLabel(tr("<b>Clone / Action Workflow:</b>"), &dlg);
+    v->addWidget(lblMode);
+
+    QComboBox *comboMode = new QComboBox(&dlg);
+    for (const CloneOption &opt : options) {
+        comboMode->addItem(opt.label);
+    }
+    if (options.isEmpty()) {
+        comboMode->addItem(tr("Manual / Custom Clone Command"));
+    }
+    v->addWidget(comboMode);
+
+    QLabel *lblCmd = new QLabel(tr("<b>Command to Execute:</b>"), &dlg);
+    v->addWidget(lblCmd);
+
+    QLineEdit *editCmd = new QLineEdit(&dlg);
+    editCmd->setStyleSheet("font-family: 'DejaVu Sans Mono', 'Consolas', monospace; color: #64ffda;");
+    if (!options.isEmpty()) {
+        editCmd->setText(options.first().command);
+    }
+    connect(comboMode, QOverload<int>::of(&QComboBox::currentIndexChanged), &dlg, [&](int idx) {
+        if (idx >= 0 && idx < options.size()) {
+            editCmd->setText(options[idx].command);
+        }
+    });
+    v->addWidget(editCmd);
+
+    QHBoxLayout *btnRow = new QHBoxLayout();
+    QPushButton *btnRun = new QPushButton(tr("🧬 Execute Auto-Clone"), &dlg);
+    btnRun->setStyleSheet("background-color: #1b5e20; border: 1px solid #00e676; color: #ffffff; font-weight: bold; padding: 6px 14px;");
+    QPushButton *btnAi = new QPushButton(tr("🤖 Hand Off to Gemini Agent"), &dlg);
+    btnAi->setStyleSheet("background-color: #4a148c; border: 1px solid #aa00ff; color: #ffffff; font-weight: bold; padding: 6px 12px;");
+    QPushButton *btnCancel = new QPushButton(tr("Cancel"), &dlg);
+    btnRow->addWidget(btnRun);
+    btnRow->addWidget(btnAi);
+    btnRow->addStretch(1);
+    btnRow->addWidget(btnCancel);
+    v->addLayout(btnRow);
+
+    int dlgResult = 0; // 1 = run, 2 = hand off to AI
+    connect(btnRun, &QPushButton::clicked, &dlg, [&]() { dlgResult = 1; dlg.accept(); });
+    connect(btnAi, &QPushButton::clicked, &dlg, [&]() { dlgResult = 2; dlg.accept(); });
+    connect(btnCancel, &QPushButton::clicked, &dlg, &QDialog::reject);
+
+    if (dlg.exec() != QDialog::Accepted) {
+        return;
+    }
+
+    if (dlgResult == 2) {
+        launchModuleAiAssist(QString(
+            "Auto Type & Clone detected a **%1** (%2, ID/UID: `%3`). Help me complete the safest cloning workflow based on this scan output:\n```\n%4\n```")
+            .arg(detectedType, detectedFreq, detectedId.isEmpty() ? "unknown" : detectedId, fullScanOutput.right(1500)));
+        return;
+    }
+
+    QString cmdToRun = editCmd->text().trimmed();
+    if (cmdToRun.isEmpty()) {
+        return;
+    }
+
+    int idx = comboMode->currentIndex();
+    bool needsSwap = (idx >= 0 && idx < options.size()) ? options[idx].swapBeforeRun : true;
+    bool fullMfClone = (idx >= 0 && idx < options.size()) ? options[idx].isFullMifareAutopwnClone : false;
+
+    if (fullMfClone) {
+        refreshOutput(QString("\n[+] 🧬 Step 1/2: Running source dump: %1\n").arg(cmdToRun));
+        refreshCMD(cmdToRun);
+        QString pwnOut = util->execCMDWithOutput(cmdToRun, Util::ReturnTrigger(15000));
+        pwnOut.remove(ansiRegex);
+
+        // Locate generated dump .bin file in working directory
+        QString dumpFile;
+        QRegularExpression dumpRe("(hf-mf-[0-9A-Fa-f]+-dump[^\\s\"']*\\.bin)");
+        QRegularExpressionMatch dm = dumpRe.match(pwnOut);
+        if (dm.hasMatch()) {
+            dumpFile = dm.captured(1);
+        } else {
+            QDir dir = (clientWorkingDir && clientWorkingDir->exists() && !clientWorkingDir->path().isEmpty())
+                ? *clientWorkingDir
+                : QDir::current();
+            QFileInfoList bins = dir.entryInfoList(QStringList() << "hf-mf-*-dump*.bin", QDir::Files, QDir::Time);
+            if (!bins.isEmpty()) {
+                dumpFile = bins.first().fileName();
+            }
+        }
+
+        if (dumpFile.isEmpty()) {
+            QMessageBox::warning(this, tr("Auto Type & Clone"),
+                tr("Auto-pwn finished, but no dump .bin file was detected in the working directory.\nCheck the console log for details."));
+            return;
+        }
+
+        // Load dump into Mifare table too
+        QDir dir = (clientWorkingDir && clientWorkingDir->exists() && !clientWorkingDir->path().isEmpty())
+            ? *clientWorkingDir
+            : QDir::current();
+        if (QFile::exists(dir.filePath(dumpFile))) {
+            mifare->data_loadDataFile(dir.filePath(dumpFile));
+            mifare->data_syncWithDataWidget(true);
+        }
+
+        QMessageBox::StandardButton ready = QMessageBox::question(
+            this,
+            tr("Swap to Blank Magic Card (Step 2/2)"),
+            tr("Source dump saved to:\n%1\n\nRemove the original card and place your blank Magic Gen1a card on the HF antenna.\n\nWrite clone now using `hf mf cload -f %1`?").arg(dumpFile),
+            QMessageBox::Yes | QMessageBox::No,
+            QMessageBox::Yes);
+
+        if (ready == QMessageBox::Yes) {
+            QString cloadCmd = QString("hf mf cload -f %1").arg(dumpFile);
+            refreshOutput(QString("\n[+] 🧬 Step 2/2: Writing clone to Magic Gen1a: %1\n").arg(cloadCmd));
+            refreshCMD(cloadCmd);
+            util->execCMD(cloadCmd);
+        }
+        return;
+    }
+
+    if (needsSwap) {
+        QMessageBox::StandardButton ready = QMessageBox::question(
+            this,
+            tr("Place Blank / Magic Target Tag"),
+            tr("Remove the source card and place your writable target tag (%1) on the Proxmark3 antenna.\n\nReady to execute:\n%2")
+                .arg(targetHint.isEmpty() ? tr("blank/magic tag") : targetHint, cmdToRun),
+            QMessageBox::Yes | QMessageBox::No,
+            QMessageBox::Yes);
+        if (ready != QMessageBox::Yes) {
+            refreshOutput("[!] 🧬 Auto Type & Clone cancelled before write.\n");
+            return;
+        }
+    }
+
+    refreshOutput(QString("\n[+] 🧬 Executing: %1\n").arg(cmdToRun));
+    refreshCMD(cmdToRun);
+    util->execCMD(cmdToRun);
 }
 
 QString MainWindow::getModernDarkStyle()

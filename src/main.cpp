@@ -4,7 +4,6 @@
 #include <QSettings>
 #include <QTranslator>
 #include <QMessageBox>
-#include <QTextCodec>
 #include <QDir>
 
 int main(int argc, char *argv[])
@@ -20,8 +19,6 @@ int main(int argc, char *argv[])
     }
     delete pluginDir;
 
-    QCoreApplication::setAttribute(Qt::AA_EnableHighDpiScaling);
-    QTextCodec::setCodecForLocale(QTextCodec::codecForName("UTF-8"));
     QApplication a(argc, argv);
 
     QIcon appIcon("/home/kali/.local/share/icons/hicolor/256x256/apps/proxmark3gui.png");
@@ -36,7 +33,6 @@ int main(int argc, char *argv[])
                       ? "/home/kali/Proxmark3GUI/GUIsettings.ini"
                       : (QCoreApplication::applicationDirPath() + "/GUIsettings.ini");
     QSettings* settings = new QSettings(iniPath, QSettings::IniFormat);
-    settings->setIniCodec("UTF-8");
     settings->beginGroup("language");
     QString languageFile = settings->value("extPath").toString();
     QString languageName = settings->value("name").toString();
