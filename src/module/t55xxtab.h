@@ -33,8 +33,10 @@ private:
     QVariantMap configMap;
 
     void setGUIState(bool st);
+    void setupAiBar();
 signals:
     void setParentGUIState(bool st);
+    void aiAssistRequested(const QString &prompt);
 };
 
 #endif // T55XXTAB_H

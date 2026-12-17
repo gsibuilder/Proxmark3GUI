@@ -235,6 +235,12 @@ void EMVTab::setupUI()
     connect(btnCardInfo, &QPushButton::clicked, this, &EMVTab::onCardInfoClicked);
     topLayout->addWidget(btnCardInfo);
 
+    QPushButton *btnAiAnalyze = new QPushButton(tr("🤖 AI Analyze EMV"), topBar);
+    btnAiAnalyze->setToolTip(tr("Send loaded/scanned EMV card metadata & TLV tree to Gemini Agent for security & compliance analysis"));
+    btnAiAnalyze->setStyleSheet("background-color: #4a148c; border: 1px solid #aa00ff; color: #ffffff; font-weight: bold; padding: 6px 12px; border-radius: 4px;");
+    connect(btnAiAnalyze, &QPushButton::clicked, this, &EMVTab::onAiAnalyzeCardClicked);
+    topLayout->addWidget(btnAiAnalyze);
+
     topLayout->addStretch(1);
     mainLayout->addWidget(topBar);
 
@@ -492,6 +498,12 @@ void EMVTab::setupUI()
     btnOpenWebPos->setStyleSheet("background-color: #1e293b; color: #00e5ff; border: 1px solid #00b4d8; font-weight: bold; padding: 6px 10px; border-radius: 4px;");
     connect(btnOpenWebPos, &QPushButton::clicked, this, &EMVTab::onOpenWebPosClicked);
     gwFormLayout->addWidget(btnOpenWebPos);
+
+    QPushButton *btnAiAuditGw = new QPushButton(tr("🛡️ AI Audit Ledger"), tabGateway);
+    btnAiAuditGw->setToolTip(tr("Ask Gemini Agent to audit the loaded EMV card & recent online payment gateway ledger entries"));
+    btnAiAuditGw->setStyleSheet("background-color: #311b92; color: #ffffff; border: 1px solid #7c4dff; font-weight: bold; padding: 6px 10px; border-radius: 4px;");
+    connect(btnAiAuditGw, &QPushButton::clicked, this, &EMVTab::onAiAuditGatewayClicked);
+    gwFormLayout->addWidget(btnAiAuditGw);
 
     gwLayout->addLayout(gwFormLayout);
 
@@ -1874,4 +1886,48 @@ QJsonObject EMVTab::exportAgentState(bool includeTlv) const
 
     return state;
 }
+
+void EMVTab::onAiAnalyzeCardClicked()
+{
+    bool hasCard = !rawPan.isEmpty() || !currentUid.isEmpty() || !currentAid.isEmpty();
+    QString prompt = hasCard
+        ? "Analyze the currently loaded EMV smartcard using `get_emv_card_state` (with TLV entries). "
+          "Explain the detected application/AID, AIP/AFL/CVM capabilities, ARQC/ATC/CID cryptogram status, "
+          "service code implications, and any security or contactless configuration observations."
+        : "No EMV card is currently loaded in the EMV Smartcard tab. Check `get_pm3_status` and if connected, "
+          "run `emv_action` (`scan_live`) or `hf emv scan` to inspect the contactless card on the antenna, then analyze its AIDs and TLV structure.";
+    emit aiAssistRequested(prompt);
+}
+
+void EMVTab::onAiAuditGatewayClicked()
+{
+    QJsonArray recent;
+    int limit = qMin(cachedLedgerArray.size(), 10);
+    for (int i = 0; i < limit; ++i) {
+        QJsonObject tx = cachedLedgerArray[i].toObject();
+        QJsonObject safeTx;
+        safeTx["tx_id"] = tx["tx_id"];
+        safeTx["timestamp"] = tx["timestamp"];
+        safeTx["amount"] = tx["amount_formatted"];
+        safeTx["status"] = tx["status"];
+        safeTx["response_code"] = tx["response_code"];
+        safeTx["processor"] = tx["processor"];
+        safeTx["aid"] = tx["aid"];
+        safeTx["arqc"] = tx["arqc"];
+        recent.append(safeTx);
+    }
+
+    QString ledgerJson = recent.isEmpty()
+        ? QString("(ledger is currently empty)")
+        : QString::fromUtf8(QJsonDocument(recent).toJson(QJsonDocument::Compact));
+
+    QString prompt = QString(
+        "Perform an EMV & Payment Gateway audit: inspect the currently loaded EMV card via `get_emv_card_state` "
+        "and review these recent Online Payment Gateway ledger entries:\n```json\n%1\n```\n"
+        "Summarize approval/decline patterns, response codes, cryptogram (ARQC/CID/ATC) consistency, and troubleshooting recommendations."
+    ).arg(ledgerJson);
+
+    emit aiAssistRequested(prompt);
+}
+
 

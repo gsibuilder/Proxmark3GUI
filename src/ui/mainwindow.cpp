@@ -3,6 +3,7 @@
 
 #include <QJsonDocument>
 #include <QDirIterator>
+#include <QShortcut>
 
 MainWindow::MainWindow(QWidget *parent):
     QMainWindow(parent)
@@ -25,6 +26,7 @@ MainWindow::MainWindow(QWidget *parent):
     btnAutoDetectClient = nullptr;
     quickStopTopBtn = nullptr;
     quickPullEmvBtn = nullptr;
+    quickAiReconBtn = nullptr;
 
     hwTab = nullptr;
     lfVoltageLabel = nullptr;
@@ -93,6 +95,7 @@ MainWindow::MainWindow(QWidget *parent):
     t55xxTab = new T55xxTab(util);
     connect(lf, &LF::LFfreqConfChanged, this, &MainWindow::onLFfreqConfChanged);
     connect(t55xxTab, &T55xxTab::setParentGUIState, this, &MainWindow::setState);
+    connect(t55xxTab, &T55xxTab::aiAssistRequested, this, &MainWindow::launchModuleAiAssist);
 
     int oldT55xxIdx = ui->funcTab->indexOf(ui->t55xxTab);
     if (oldT55xxIdx != -1) {
@@ -100,6 +103,7 @@ MainWindow::MainWindow(QWidget *parent):
     }
 
     emvTab = new EMVTab(util, this);
+    connect(emvTab, &EMVTab::aiAssistRequested, this, &MainWindow::launchModuleAiAssist);
     agentTab = new AgentTab(genai, settings, this);
     connect(agentTab, &AgentTab::runPromptRequested, this, &MainWindow::onAgentTabPromptRequested);
     connect(agentTab, &AgentTab::runPm3CommandRequested, this, &MainWindow::onAgentTabRunPm3Command);
@@ -117,6 +121,15 @@ MainWindow::MainWindow(QWidget *parent):
     setupTopToolbar();
     setupConsoleDrawer();
     setupHardwareTab();
+    setupModuleAIBars();
+
+    QShortcut *aiShortcut = new QShortcut(QKeySequence("Ctrl+K"), this);
+    connect(aiShortcut, &QShortcut::activated, this, [this]() {
+        if (agentTab) {
+            ui->funcTab->setCurrentWidget(agentTab);
+            agentTab->focusInput();
+        }
+    });
 
     portSearchTimer = new QTimer(this);
     portSearchTimer->setInterval(2000);
@@ -124,6 +137,14 @@ MainWindow::MainWindow(QWidget *parent):
     portSearchTimer->start();
 
     contextMenu = new QMenu();
+    QAction* openAgentAct = new QAction(tr("🤖 Open Gemini Agent (Ctrl+K)"), this);
+    connect(openAgentAct, &QAction::triggered, this, [this]() {
+        if (agentTab) {
+            ui->funcTab->setCurrentWidget(agentTab);
+            agentTab->focusInput();
+        }
+    });
+    contextMenu->addAction(openAgentAct);
     QAction* toggleConsoleAct = new QAction(tr("Toggle Console (Ctrl+`)"), this);
     connect(toggleConsoleAct, &QAction::triggered, this, &MainWindow::toggleConsoleDrawer);
     contextMenu->addAction(toggleConsoleAct);
@@ -2169,6 +2190,17 @@ void MainWindow::setupTopToolbar()
     });
     ui->horizontalLayout->addWidget(quickPullEmvBtn);
 
+    quickAiReconBtn = new QPushButton(tr("🤖 AI Recon"), ui->centralwidget);
+    quickAiReconBtn->setObjectName("quickAiReconBtn");
+    quickAiReconBtn->setToolTip(tr("Launch Gemini Agent autonomous card & hardware recon (Ctrl+K to open AI Agent)"));
+    quickAiReconBtn->setStyleSheet("background-color: #4a148c; color: #ffffff; font-weight: bold; padding: 4px 10px; border-radius: 4px; border: 1px solid #aa00ff;");
+    connect(quickAiReconBtn, &QPushButton::clicked, this, [this]() {
+        launchModuleAiAssist(
+            "Run a quick autonomous reconnaissance: check `get_pm3_status`, run `hf search` and `lf search` if connected, "
+            "identify any card or tag on the antenna, switch to the most relevant GUI tab, and recommend next actions.");
+    });
+    ui->horizontalLayout->addWidget(quickAiReconBtn);
+
     toggleConsoleBtn = new QPushButton(tr("▼ Console"), ui->centralwidget);
     toggleConsoleBtn->setObjectName("toggleConsoleBtn");
     toggleConsoleBtn->setToolTip(tr("Toggle bottom console drawer (Ctrl+` or F12)"));
@@ -2257,6 +2289,9 @@ void MainWindow::setupConsoleDrawer()
 
     ui->Raw_CMDEdit->setPlaceholderText(tr("Type PM3 command, or ask Gemini Agent with 'agent <task>' / '? <question>' (e.g. agent scan card & diagnose)..."));
     ui->Raw_sendCMDButton->setText(tr("Send ↵"));
+
+    ui->Raw_outputEdit->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(ui->Raw_outputEdit, &QPlainTextEdit::customContextMenuRequested, this, &MainWindow::onConsoleContextMenuRequested);
 
     ui->verticalLayout_2->removeWidget(ui->funcTab);
 
@@ -2412,12 +2447,154 @@ void MainWindow::setupHardwareTab()
 
     contentLayout->addWidget(hwCardGroupBox);
 
+    // GroupBox 4: AI Hardware & RF Diagnostics
+    QGroupBox* hwAiGroupBox = new QGroupBox(tr("🤖 AI Hardware & RF Diagnostics"), scrollContent);
+    QHBoxLayout* hwAiLayout = new QHBoxLayout(hwAiGroupBox);
+    hwAiLayout->setSpacing(8);
+
+    QPushButton* btnAiHwHealth = new QPushButton(tr("🩺 AI Full Hardware Health Check"), hwAiGroupBox);
+    btnAiHwHealth->setStyleSheet("background-color: #4a148c; border: 1px solid #aa00ff; color: #ffffff; font-weight: bold; padding: 6px 12px;");
+    connect(btnAiHwHealth, &QPushButton::clicked, this, [this]() {
+        launchModuleAiAssist(
+            "Run a comprehensive Proxmark3 hardware diagnostic: check `get_pm3_status`, run `hw status`, `hw version`, and `hw tune`, "
+            "and check `get_lf_config_state`. Evaluate LF/HF peak coil voltages, firmware match, and flag any detuning or connection issues.");
+    });
+    hwAiLayout->addWidget(btnAiHwHealth);
+
+    QPushButton* btnAiSmartDetect = new QPushButton(tr("⚡ AI Smart Auto-Identify Card"), hwAiGroupBox);
+    btnAiSmartDetect->setStyleSheet("background-color: #311b92; border: 1px solid #7c4dff; color: #ffffff; font-weight: bold; padding: 6px 12px;");
+    connect(btnAiSmartDetect, &QPushButton::clicked, this, [this]() {
+        launchModuleAiAssist(
+            "Automatically identify whatever card or tag is on the Proxmark3 antenna: run `hf search` and `lf search`, "
+            "report the protocol/UID/ATQA/SAK or LF modulation, switch the GUI to the best matching module tab using `switch_gui_tab`, and recommend next commands.");
+    });
+    hwAiLayout->addWidget(btnAiSmartDetect);
+    hwAiLayout->addStretch(1);
+
+    contentLayout->addWidget(hwAiGroupBox);
+
     contentLayout->addStretch(1);
     scrollArea->setWidget(scrollContent);
     mainLayout->addWidget(scrollArea);
 
     int settingsIdx = ui->funcTab->indexOf(ui->settingsTab);
     ui->funcTab->insertTab(settingsIdx >= 0 ? settingsIdx : ui->funcTab->count(), hwTab, tr("Hardware & Diagnostics"));
+}
+
+void MainWindow::setupModuleAIBars()
+{
+    // 1. Mifare Tab AI Copilot Bar
+    if (ui->mifareTab && ui->verticalLayout_7) {
+        QFrame* mfAiBar = new QFrame(ui->mifareTab);
+        mfAiBar->setStyleSheet("QFrame { background-color: #191728; border: 1px solid #5e35b1; border-radius: 6px; }");
+        QHBoxLayout* h = new QHBoxLayout(mfAiBar);
+        h->setContentsMargins(10, 5, 10, 5);
+        h->setSpacing(8);
+
+        QLabel* lbl = new QLabel(tr("<b>🤖 AI Mifare Copilot:</b>"), mfAiBar);
+        lbl->setStyleSheet("color: #e040fb; border: none;");
+        h->addWidget(lbl);
+
+        QPushButton* btnMfAudit = new QPushButton(tr("⚡ AI Auto-Audit Card"), mfAiBar);
+        btnMfAudit->setStyleSheet("background-color: #4a148c; border: 1px solid #aa00ff; color: #ffffff; font-weight: bold; padding: 4px 10px;");
+        connect(btnMfAudit, &QPushButton::clicked, this, [this]() {
+            launchModuleAiAssist(
+                "Perform a Mifare Classic audit: inspect the Mifare tab with `get_mifare_state`, run `hf mf info` and `hf 14a info` if Proxmark3 is connected, "
+                "determine card size/UID/PRNG/magic status, and propose the fastest safe key recovery workflow.");
+        });
+        h->addWidget(btnMfAudit);
+
+        QPushButton* btnMfKeys = new QPushButton(tr("🗝️ AI Analyze Keys & Access Bits"), mfAiBar);
+        btnMfKeys->setStyleSheet("background-color: #311b92; border: 1px solid #7c4dff; color: #ffffff; font-weight: bold; padding: 4px 10px;");
+        connect(btnMfKeys, &QPushButton::clicked, this, [this]() {
+            launchModuleAiAssist(
+                "Inspect all keys and sector trailers in the Mifare tab using `get_mifare_state(include_blocks=true)`. "
+                "Identify weak/default keys (e.g. FFFFFFFFFFFF, A0A1A2A3A4A5, D3F7D3F7D3F7), decode access bits if trailer blocks are present, and suggest hardening or recovery steps.");
+        });
+        h->addWidget(btnMfKeys);
+
+        QPushButton* btnMfDump = new QPushButton(tr("🔍 AI Decode Loaded Dump"), mfAiBar);
+        connect(btnMfDump, &QPushButton::clicked, this, [this]() {
+            launchModuleAiAssist(
+                "Inspect the loaded Mifare dump data using `get_mifare_state(include_blocks=true)`. "
+                "Decode Block 0 manufacturer/UID/BCC, check for MAD/NDEF/value blocks or readable ASCII strings, and summarize what data is stored in each populated sector.");
+        });
+        h->addWidget(btnMfDump);
+
+        h->addStretch(1);
+        ui->verticalLayout_7->insertWidget(0, mfAiBar);
+    }
+
+    // 2. LF Tab AI Copilot Bar
+    if (ui->lfTab && ui->verticalLayout_14) {
+        QFrame* lfAiBar = new QFrame(ui->lfTab);
+        lfAiBar->setStyleSheet("QFrame { background-color: #191728; border: 1px solid #5e35b1; border-radius: 6px; }");
+        QHBoxLayout* h = new QHBoxLayout(lfAiBar);
+        h->setContentsMargins(10, 5, 10, 5);
+        h->setSpacing(8);
+
+        QLabel* lbl = new QLabel(tr("<b>🤖 AI LF Copilot:</b>"), lfAiBar);
+        lbl->setStyleSheet("color: #e040fb; border: none;");
+        h->addWidget(lbl);
+
+        QPushButton* btnLfIdentify = new QPushButton(tr("🔍 AI Identify LF Tag"), lfAiBar);
+        btnLfIdentify->setStyleSheet("background-color: #4a148c; border: 1px solid #aa00ff; color: #ffffff; font-weight: bold; padding: 4px 10px;");
+        connect(btnLfIdentify, &QPushButton::clicked, this, [this]() {
+            launchModuleAiAssist(
+                "Identify the Low Frequency tag on the LF coil: check `get_lf_config_state`, run `lf search` (and `lf t55xx detect` if applicable), "
+                "report tag protocol (EM410x, HID Prox, Indala, AWID, FDX-B, etc.), raw ID, and exact cloning or demodulation steps.");
+        });
+        h->addWidget(btnLfIdentify);
+
+        QPushButton* btnLfTune = new QPushButton(tr("📡 AI Optimize LF Config & Tuning"), lfAiBar);
+        btnLfTune->setStyleSheet("background-color: #311b92; border: 1px solid #7c4dff; color: #ffffff; font-weight: bold; padding: 4px 10px;");
+        connect(btnLfTune, &QPushButton::clicked, this, [this]() {
+            launchModuleAiAssist(
+                "Inspect current LF sampling settings via `get_lf_config_state` and run `hw tune` if connected. "
+                "Evaluate 125 kHz vs 134.2 kHz resonance voltage, divisor, decimation, and trigger threshold, and recommend optimal LF configuration.");
+        });
+        h->addWidget(btnLfTune);
+
+        h->addStretch(1);
+        ui->verticalLayout_14->insertWidget(0, lfAiBar);
+    }
+}
+
+void MainWindow::launchModuleAiAssist(const QString &prompt)
+{
+    if (prompt.trimmed().isEmpty()) return;
+    if (agentTab) {
+        ui->funcTab->setCurrentWidget(agentTab);
+    }
+    onAgentTabPromptRequested(prompt, true);
+}
+
+void MainWindow::onConsoleContextMenuRequested(const QPoint &pos)
+{
+    QMenu *menu = ui->Raw_outputEdit->createStandardContextMenu();
+    if (!menu) return;
+
+    menu->addSeparator();
+
+    QString selected = ui->Raw_outputEdit->textCursor().selectedText();
+    selected.replace(QChar(0x2029), '\n');
+    selected = selected.trimmed();
+
+    if (!selected.isEmpty()) {
+        QAction *askSelAct = menu->addAction(tr("🤖 Ask Gemini About Selected Text"));
+        connect(askSelAct, &QAction::triggered, this, [this, selected]() {
+            QString snippet = selected.left(2000);
+            launchModuleAiAssist(QString(
+                "Explain this selected Proxmark3 console snippet, decode any UIDs/ATQA/SAK/TLV/hex values or errors, "
+                "and recommend the best next commands:\n```\n%1\n```").arg(snippet));
+        });
+    }
+
+    QAction *explainAct = menu->addAction(tr("🤖 Explain Recent Console Log"));
+    connect(explainAct, &QAction::triggered, this, &MainWindow::onAiExplainClicked);
+
+    menu->exec(ui->Raw_outputEdit->mapToGlobal(pos));
+    menu->deleteLater();
 }
 
 void MainWindow::updateConnectionBadge(bool connected, const QString& info)

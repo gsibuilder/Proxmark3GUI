@@ -81,6 +81,8 @@ public slots:
     void onAgentTabPromptRequested(const QString &query, bool includeConsoleContext);
     void onAgentTabRunPm3Command(const QString &command);
     void onAgentTabApprovalDecided(const QString &callId, bool approved);
+    void launchModuleAiAssist(const QString &prompt);
+    void onConsoleContextMenuRequested(const QPoint &pos);
     void onAiResponseReady(const QString &response, const QStringList &suggestedCommands);
     void onAiThinking(const QString &statusMsg);
     void onAiAgentLog(const QString &message);
@@ -337,6 +339,7 @@ private:
     QPushButton* btnAutoDetectClient;
     QPushButton* quickStopTopBtn;
     QPushButton* quickPullEmvBtn;
+    QPushButton* quickAiReconBtn;
 
     // Hardware Tab
     QWidget* hwTab;
@@ -353,6 +356,7 @@ private:
     void setupConsoleDrawer();
     void setupTopToolbar();
     void setupHardwareTab();
+    void setupModuleAIBars();
     void setupGenAISettings();
     void executeApprovedPm3Command(const QString &callId, const QString &toolName, const QJsonObject &arguments);
     void updateConnectionBadge(bool connected, const QString& info = "");

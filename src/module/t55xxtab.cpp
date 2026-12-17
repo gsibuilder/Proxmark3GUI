@@ -1,5 +1,10 @@
 #include "t55xxtab.h"
 #include "ui_t55xxtab.h"
+#include <QFrame>
+#include <QHBoxLayout>
+#include <QVBoxLayout>
+#include <QLabel>
+#include <QPushButton>
 
 T55xxTab::T55xxTab(Util *addr, QWidget *parent) :
     QWidget(parent),
@@ -7,11 +12,60 @@ T55xxTab::T55xxTab(Util *addr, QWidget *parent) :
 {
     ui->setupUi(this);
     util = addr;
+    setupAiBar();
 }
 
 T55xxTab::~T55xxTab()
 {
     delete ui;
+}
+
+void T55xxTab::setupAiBar()
+{
+    QVBoxLayout *mainLayout = qobject_cast<QVBoxLayout*>(layout());
+    if (!mainLayout) return;
+
+    QFrame *aiBar = new QFrame(this);
+    aiBar->setStyleSheet("QFrame { background-color: #191728; border: 1px solid #5e35b1; border-radius: 6px; }");
+    QHBoxLayout *h = new QHBoxLayout(aiBar);
+    h->setContentsMargins(10, 6, 10, 6);
+    h->setSpacing(8);
+
+    QLabel *lbl = new QLabel(tr("<b>🤖 AI T55xx Copilot:</b>"), aiBar);
+    lbl->setStyleSheet("color: #e040fb; border: none;");
+    h->addWidget(lbl);
+
+    QPushButton *btnDetect = new QPushButton(tr("🔎 AI Detect & Decode Block 0"), aiBar);
+    btnDetect->setStyleSheet("background-color: #311b92; border: 1px solid #7c4dff; color: #ffffff; font-weight: bold; padding: 4px 10px;");
+    connect(btnDetect, &QPushButton::clicked, this, [this]() {
+        emit aiAssistRequested(
+            "Inspect the T55xx chip on the LF antenna: check `get_lf_config_state`, run `lf t55xx detect` and `lf t55xx info`, "
+            "decode Block 0 configuration (modulation, bitrate, password mode, max block), and flag whether the tag is password-locked or misconfigured.");
+    });
+    h->addWidget(btnDetect);
+
+    QPushButton *btnClone = new QPushButton(tr("🏷️ AI Guided EM410x Clone"), aiBar);
+    btnClone->setStyleSheet("background-color: #4a148c; border: 1px solid #aa00ff; color: #ffffff; font-weight: bold; padding: 4px 10px;");
+    connect(btnClone, &QPushButton::clicked, this, [this]() {
+        QString curId = getEm410xId();
+        QString chip = getTargetChip();
+        QString prompt = curId.isEmpty()
+            ? QString("Guide an EM410x to %1 clone: run `lf search` to read the source EM410x tag, populate its ID in the T55xx tab with `set_lf_t55xx_ui`, and provide/prepare the exact cloning command.").arg(chip)
+            : QString("Prepare to clone EM410x ID `%1` onto a `%2` chip: verify the tag on the antenna with `lf t55xx detect` first, ensure Block 0 is clean/unlocked, and request approval before executing the clone command.").arg(curId, chip);
+        emit aiAssistRequested(prompt);
+    });
+    h->addWidget(btnClone);
+
+    QPushButton *btnRecover = new QPushButton(tr("🔓 AI Password / Wipe Helper"), aiBar);
+    connect(btnRecover, &QPushButton::clicked, this, [this]() {
+        emit aiAssistRequested(
+            "Help diagnose and recover a T5577/T5555 tag: run `lf t55xx detect` to check if the chip responds or appears password-protected/bricked, "
+            "explain safe recovery options (`lf t55xx chk`, `lf t55xx wipe`, `lf t55xx restore`), and ask before any write/wipe command.");
+    });
+    h->addWidget(btnRecover);
+
+    h->addStretch(1);
+    mainLayout->insertWidget(0, aiBar);
 }
 
 void T55xxTab::setConfigMap(const QVariantMap &configMap)

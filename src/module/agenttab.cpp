@@ -692,6 +692,14 @@ void AgentTab::launchPlaybook(const QString &title, const QString &prompt)
     emit runPromptRequested(prompt, m_chkAttachConsole->isChecked());
 }
 
+void AgentTab::focusInput()
+{
+    if (m_inputEdit) {
+        m_inputEdit->setFocus();
+        m_inputEdit->selectAll();
+    }
+}
+
 void AgentTab::onSendClicked()
 {
     QString query = m_inputEdit->text().trimmed();

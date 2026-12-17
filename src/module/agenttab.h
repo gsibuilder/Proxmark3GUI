@@ -32,6 +32,7 @@ public:
     void clearPendingApproval();
     bool hasPendingApproval() const { return !m_pendingApprovalCallId.isEmpty(); }
     QString pendingApprovalCallId() const { return m_pendingApprovalCallId; }
+    void focusInput();
 
 signals:
     void runPromptRequested(const QString &query, bool includeConsoleContext);

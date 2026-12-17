@@ -68,6 +68,11 @@ public slots:
     void onOpenWebPosClicked();
     void onRefreshGatewayLedger();
     void checkGatewayHealth();
+    void onAiAnalyzeCardClicked();
+    void onAiAuditGatewayClicked();
+
+signals:
+    void aiAssistRequested(const QString &prompt);
 
 private:
     Util *util;

@@ -1259,6 +1259,137 @@ def api_tap_and_pay():
     return jsonify(auth_res)
 
 
+def _load_gemini_settings() -> dict:
+    """Resolve Gemini API key & model from environment or local GUIsettings.ini (never hardcoded)."""
+    import configparser
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+    endpoint = "https://generativelanguage.googleapis.com/v1beta"
+
+    ini_candidates = [
+        "/home/kali/Proxmark3GUI/GUIsettings.ini",
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "GUIsettings.ini"),
+        os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "GUIsettings.ini"),
+    ]
+    for path in ini_candidates:
+        if os.path.isfile(path):
+            try:
+                cp = configparser.ConfigParser()
+                cp.read(path, encoding="utf-8")
+                if cp.has_section("GenAI"):
+                    if not api_key and cp.has_option("GenAI", "apiKey"):
+                        api_key = cp.get("GenAI", "apiKey").strip()
+                    if cp.has_option("GenAI", "model"):
+                        m = cp.get("GenAI", "model").strip()
+                        if m.startswith("gemini"):
+                            model = m
+                    if cp.has_option("GenAI", "endpoint"):
+                        ep = cp.get("GenAI", "endpoint").strip()
+                        if "googleapis.com" in ep:
+                            endpoint = ep.rstrip("/")
+                break
+            except Exception:
+                pass
+    return {"api_key": api_key, "model": model, "endpoint": endpoint}
+
+
+@app.route("/api/ai/ask", methods=["POST"])
+def api_ai_ask():
+    data = request.get_json(silent=True) or {}
+    prompt = str(data.get("prompt", "")).strip()
+    if not prompt:
+        return jsonify({"ok": False, "error": "Prompt is required."}), 400
+
+    ai_cfg = _load_gemini_settings()
+    ledger = load_ledger()[:15]
+    safe_ledger = []
+    for tx in ledger:
+        card = tx.get("card") or {}
+        emv = tx.get("emv_telemetry") or {}
+        safe_ledger.append({
+            "tx_id": tx.get("tx_id"),
+            "timestamp": tx.get("timestamp"),
+            "amount": tx.get("amount_formatted"),
+            "approved": tx.get("approved"),
+            "de39": tx.get("iso8583_de39_response_code"),
+            "message": tx.get("response_message"),
+            "brand": card.get("brand"),
+            "pan_masked": card.get("pan_masked"),
+            "expiry": card.get("expiry"),
+            "atc": emv.get("atc_9F36"),
+            "arqc": emv.get("arqc_9F26"),
+        })
+
+    if not ai_cfg["api_key"]:
+        approved_cnt = sum(1 for t in safe_ledger if t.get("approved"))
+        declined_cnt = len(safe_ledger) - approved_cnt
+        return jsonify({
+            "ok": True,
+            "model": "offline-gateway-expert",
+            "response": (
+                f"[Offline Gateway Assistant — set GEMINI_API_KEY or configure Gemini in Proxmark3GUI Settings for live AI]\n"
+                f"Ledger snapshot: {len(safe_ledger)} recent transactions ({approved_cnt} approved, {declined_cnt} declined).\n"
+                f"Tip: Use Proxmark3GUI → 🤖 AI Agent tab → 🔑 Key to activate full Gemini analysis."
+            ),
+        })
+
+    base = ai_cfg["endpoint"]
+    if ":generateContent" in base:
+        url = base.replace("{model}", ai_cfg["model"])
+    elif base.endswith("/models"):
+        url = f"{base}/{ai_cfg['model']}:generateContent"
+    else:
+        url = f"{base}/models/{ai_cfg['model']}:generateContent"
+
+    context_block = json.dumps(safe_ledger, indent=2) if data.get("include_ledger", True) else "[]"
+    payload = {
+        "system_instruction": {
+            "parts": [{
+                "text": (
+                    "You are an expert EMV, ISO-8583, Stripe, and Proxmark3 payment gateway security analyst. "
+                    "Analyze the provided masked ledger and answer concisely with actionable diagnostics."
+                )
+            }]
+        },
+        "contents": [{
+            "role": "user",
+            "parts": [{
+                "text": f"Recent Gateway Ledger (masked):\n```json\n{context_block}\n```\n\nUser Question:\n{prompt}"
+            }]
+        }],
+        "generationConfig": {"temperature": 0.2},
+    }
+
+    try:
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "x-goog-api-key": ai_cfg["api_key"],
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        parts = body.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+        answer = "\n\n".join(
+            p.get("text", "").strip()
+            for p in parts
+            if p.get("text") and not p.get("thought", False)
+        ).strip()
+        return jsonify({"ok": True, "model": ai_cfg["model"], "response": answer or "No response returned."})
+    except urllib.error.HTTPError as e:
+        err_body = e.read().decode("utf-8", errors="replace")
+        try:
+            err_msg = json.loads(err_body).get("error", {}).get("message", str(e))
+        except Exception:
+            err_msg = str(e)
+        return jsonify({"ok": False, "error": f"Gemini API error: {err_msg}"}), 502
+    except Exception as e:
+        return jsonify({"ok": False, "error": f"AI request failed: {e}"}), 502
+
+
 @app.route("/", methods=["GET"])
 def index_dashboard():
     cfg = load_gateway_config()
@@ -1423,6 +1554,22 @@ def index_dashboard():
           <tbody id="ledgerBody"></tbody>
         </table>
       </div>
+    </div>
+
+    <div class="card" style="margin-top:18px; border-color:#5e35b1;">
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
+        <h2 style="margin:0; color:#e040fb;">🤖 Gemini AI Gateway Copilot</h2>
+        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+          <button onclick="askGatewayAI('Audit recent gateway transactions, approval/decline patterns, and ISO-8583 DE39 response codes.')" style="background:#311b92; color:#fff; border:1px solid #7c4dff; padding:6px 10px; border-radius:6px; cursor:pointer; font-weight:600;">🛡️ Audit Ledger</button>
+          <button onclick="askGatewayAI('Explain the EMV ARQC, ATC, and issuer ARPC cryptogram values seen in recent transactions.')" style="background:#4a148c; color:#fff; border:1px solid #aa00ff; padding:6px 10px; border-radius:6px; cursor:pointer; font-weight:600;">💳 Explain Cryptograms</button>
+          <button onclick="askGatewayAI('Diagnose any Stripe or Proxmark3 gateway configuration issues and suggest next checks.')" style="background:#1e293b; color:#00e5ff; border:1px solid #00b4d8; padding:6px 10px; border-radius:6px; cursor:pointer; font-weight:600;">🔧 Diagnose Gateway</button>
+        </div>
+      </div>
+      <div style="display:flex; gap:8px; margin-bottom:10px;">
+        <input id="aiPromptInput" type="text" placeholder="Ask Gemini about transactions, EMV tags, ISO-8583 codes, or Stripe errors..." style="flex:1; padding:10px; border-radius:6px; border:1px solid #334155; background:#0b0f19; color:#fff;" onkeydown="if(event.key==='Enter') askGatewayAI();">
+        <button id="aiAskBtn" onclick="askGatewayAI()" style="background:#5e17eb; color:#fff; border:1px solid #b388ff; padding:8px 16px; border-radius:6px; cursor:pointer; font-weight:700;">Ask AI ↵</button>
+      </div>
+      <pre id="aiResponseBox" style="background:#090d16; border:1px solid #263354; border-radius:6px; padding:12px; color:#e2e8f0; white-space:pre-wrap; max-height:260px; overflow-y:auto; margin:0; font-size:13px;">Ready. Click a quick audit button or ask Gemini any EMV/POS question.</pre>
     </div>
   </div>
 
@@ -1652,6 +1799,36 @@ async function loadLedger() {{
     }}
   }} catch (e) {{}}
 }}
+async function askGatewayAI(presetPrompt) {{
+  const input = document.getElementById('aiPromptInput');
+  const box = document.getElementById('aiResponseBox');
+  const btn = document.getElementById('aiAskBtn');
+  const prompt = (presetPrompt || input.value || '').trim();
+  if (!prompt) return;
+  if (!presetPrompt) input.value = '';
+  btn.disabled = true;
+  btn.textContent = 'Thinking...';
+  box.textContent = '🤖 Analyzing gateway ledger & EMV context...';
+  try {{
+    const resp = await fetch('/api/ai/ask', {{
+      method: 'POST',
+      headers: {{'Content-Type': 'application/json'}},
+      body: JSON.stringify({{ prompt: prompt, include_ledger: true }})
+    }});
+    const data = await resp.json();
+    if (data.ok) {{
+      box.textContent = '[' + (data.model || 'Gemini') + ']\\n' + data.response;
+    }} else {{
+      box.textContent = '⚠️ ' + (data.error || 'AI request failed');
+    }}
+  }} catch (err) {{
+    box.textContent = '⚠️ Error: ' + err.message;
+  }} finally {{
+    btn.disabled = false;
+    btn.textContent = 'Ask AI ↵';
+  }}
+}}
+
 loadLedger();
 </script>
 </body>
