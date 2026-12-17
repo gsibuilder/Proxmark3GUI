@@ -90,12 +90,15 @@ void GenAICopilot::loadSettings(QSettings *settings)
 {
     if (!settings) return;
     settings->beginGroup("GenAI");
-    int defaultBackend = QString::fromUtf8(qgetenv("GEMINI_API_KEY")).trimmed().isEmpty()
-        ? static_cast<int>(BACKEND_BUILTIN)
-        : static_cast<int>(BACKEND_GEMINI);
-    m_backend = static_cast<BackendType>(settings->value("backend", defaultBackend).toInt());
+    m_backend = static_cast<BackendType>(settings->value("backend", static_cast<int>(BACKEND_GEMINI)).toInt());
     m_endpoint = settings->value("endpoint", defaultEndpointFor(m_backend)).toString();
+    if (m_endpoint.trimmed().isEmpty()) {
+        m_endpoint = defaultEndpointFor(m_backend);
+    }
     m_model = settings->value("model", defaultModelFor(m_backend)).toString();
+    if (m_model.trimmed().isEmpty()) {
+        m_model = defaultModelFor(m_backend);
+    }
     m_apiKey = settings->value("apiKey", "").toString();
     m_agentMode = settings->value("agentMode", true).toBool();
     m_approvalPolicy = static_cast<ApprovalPolicy>(settings->value("approvalPolicy", static_cast<int>(APPROVAL_CONFIRM_WRITE)).toInt());
