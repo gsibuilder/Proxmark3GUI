@@ -1,4 +1,4 @@
-﻿#ifndef T55XXTAB_H
+#ifndef T55XXTAB_H
 #define T55XXTAB_H
 
 #include "common/util.h"
@@ -18,6 +18,10 @@ public:
     ~T55xxTab();
 
     void setConfigMap(const QVariantMap& configMap);
+    QString getEm410xId() const;
+    void setEm410xId(const QString &id);
+    QString getTargetChip() const;
+    void setTargetChip(const QString &chip);
 private slots:
     void on_Clone_EM410xReadButton_clicked();
 

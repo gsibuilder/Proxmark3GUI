@@ -1,4 +1,4 @@
-﻿#include "mifare.h"
+#include "mifare.h"
 #include <QJsonArray>
 
 const Mifare::CardType Mifare::card_mini =
@@ -1390,3 +1390,62 @@ QString Mifare::getTraceSavePath()
         return QString();
     return reMatch.captured(1).trimmed();
 }
+
+QJsonObject Mifare::exportAgentState(bool includeBlocks, int sectorFilter) const
+{
+    QJsonObject state;
+    state["ok"] = true;
+    state["card_type"] = cardType.typeText;
+    state["sectors"] = static_cast<int>(cardType.sector_size);
+    state["blocks"] = static_cast<int>(cardType.block_size);
+
+    QString blk0 = (dataList && !dataList->isEmpty()) ? dataList->at(0).trimmed() : QString();
+    state["uid"] = (blk0.length() >= 8) ? blk0.left(8) : QString();
+
+    QJsonArray populatedKeys;
+    int keyACount = 0;
+    int keyBCount = 0;
+    for (int s = 0; s < cardType.sector_size; ++s) {
+        if (sectorFilter >= 0 && s != sectorFilter) continue;
+        QString ka = (keyAList && s < keyAList->size()) ? keyAList->at(s).trimmed() : QString();
+        QString kb = (keyBList && s < keyBList->size()) ? keyBList->at(s).trimmed() : QString();
+        bool validA = data_isKeyValid(ka);
+        bool validB = data_isKeyValid(kb);
+        if (validA) keyACount++;
+        if (validB) keyBCount++;
+        if (validA || validB || sectorFilter >= 0) {
+            QJsonObject kObj;
+            kObj["sector"] = s;
+            if (validA) kObj["key_a"] = ka;
+            if (validB) kObj["key_b"] = kb;
+            populatedKeys.append(kObj);
+        }
+    }
+    state["populated_key_a_count"] = keyACount;
+    state["populated_key_b_count"] = keyBCount;
+    state["keys"] = populatedKeys;
+
+    int populatedBlockCount = 0;
+    QJsonArray blocksArr;
+    for (int b = 0; b < cardType.block_size; ++b) {
+        int sec = data_b2s(b);
+        if (sectorFilter >= 0 && sec != sectorFilter) continue;
+        QString d = (dataList && b < dataList->size()) ? dataList->at(b).trimmed() : QString();
+        if (!d.isEmpty()) {
+            populatedBlockCount++;
+            if (includeBlocks || sectorFilter >= 0) {
+                QJsonObject bObj;
+                bObj["block"] = b;
+                bObj["sector"] = sec;
+                bObj["hex"] = d;
+                blocksArr.append(bObj);
+            }
+        }
+    }
+    state["populated_block_count"] = populatedBlockCount;
+    if (includeBlocks || sectorFilter >= 0) {
+        state["block_data"] = blocksArr;
+    }
+    return state;
+}
+

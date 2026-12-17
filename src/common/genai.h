@@ -69,6 +69,7 @@ public slots:
     void ask(const QString &userQuery, const QString &terminalContext = "");
     void explainOutput(const QString &terminalContext);
     void testConnection();
+    void fetchAvailableModels();
     void submitToolResult(const QString &callId, const QString &toolName, const QJsonObject &result);
     void stopAgent();
     void clearHistory();
@@ -78,6 +79,7 @@ signals:
     void thinking(const QString &statusMsg);
     void errorOccurred(const QString &error);
     void testConnectionResult(bool success, const QString &message);
+    void availableModelsReady(const QStringList &models, const QString &error);
     void toolCallRequested(const QString &callId, const QString &toolName, const QJsonObject &arguments, bool requiresApproval);
     void toolResultSubmitted(const QString &callId, const QString &toolName, const QJsonObject &result);
     void userPromptSubmitted(const QString &query);
@@ -143,6 +145,8 @@ private:
     bool shouldRequireApproval(const QString &toolName, const QJsonObject &args) const;
 
     QUrl buildGeminiUrl() const;
+    QUrl buildGeminiModelsUrl() const;
+    void handleModelsReply(QNetworkReply *reply, const QByteArray &rawData);
     QString buildAgentSystemPrompt() const;
     QJsonArray buildGeminiToolDeclarations() const;
     QJsonArray buildOpenAIToolDeclarations() const;

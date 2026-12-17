@@ -38,6 +38,7 @@ AgentTab::AgentTab(GenAICopilot *copilot, QSettings *settings, QWidget *parent)
         connect(m_copilot, &GenAICopilot::errorOccurred, this, &AgentTab::onErrorOccurred);
         connect(m_copilot, &GenAICopilot::toolCallRequested, this, &AgentTab::onToolCallRequested);
         connect(m_copilot, &GenAICopilot::toolResultSubmitted, this, &AgentTab::onToolResultSubmitted);
+        connect(m_copilot, &GenAICopilot::availableModelsReady, this, &AgentTab::onAvailableModelsReady);
     }
 }
 
@@ -70,7 +71,7 @@ void AgentTab::setupUi()
     m_lblPm3Badge->setStyleSheet("color: #ff8a80; font-weight: 600; padding: 2px 8px; background: #261a1d; border: 1px solid #5c2a30; border-radius: 10px;");
     topLayout->addWidget(m_lblPm3Badge);
 
-    topLayout->addSpacing(6);
+    topLayout->addSpacing(4);
 
     QLabel *lblModel = new QLabel(tr("Model:"), topBar);
     lblModel->setStyleSheet("color: #9e9fb0; border: none;");
@@ -87,6 +88,17 @@ void AgentTab::setupUi()
     m_comboModel->setMinimumWidth(145);
     connect(m_comboModel, &QComboBox::currentTextChanged, this, &AgentTab::onQuickConfigChanged);
     topLayout->addWidget(m_comboModel);
+
+    m_btnRefreshModels = new QPushButton(tr("🔄"), topBar);
+    m_btnRefreshModels->setMaximumWidth(32);
+    m_btnRefreshModels->setToolTip(tr("Fetch live models from Gemini / active API backend"));
+    connect(m_btnRefreshModels, &QPushButton::clicked, this, &AgentTab::onRefreshModelsClicked);
+    topLayout->addWidget(m_btnRefreshModels);
+
+    m_btnKeyToggle = new QPushButton(tr("🔑 Key"), topBar);
+    m_btnKeyToggle->setToolTip(tr("Show/hide quick Gemini API Key setup bar"));
+    connect(m_btnKeyToggle, &QPushButton::clicked, this, &AgentTab::onToggleKeyBarClicked);
+    topLayout->addWidget(m_btnKeyToggle);
 
     m_chkAgentMode = new QCheckBox(tr("Agentic"), topBar);
     m_chkAgentMode->setToolTip(tr("Allow Gemini to autonomously invoke Proxmark3 & GUI tools"));
@@ -137,6 +149,38 @@ void AgentTab::setupUi()
 
     rootLayout->addWidget(topBar);
 
+    // 1b. In-Tab Gemini API Key Quick-Setup Bar
+    m_keySetupBar = new QFrame(this);
+    m_keySetupBar->setStyleSheet("QFrame { background-color: #191728; border: 1px solid #5e35b1; border-radius: 6px; }");
+    QHBoxLayout *keyLayout = new QHBoxLayout(m_keySetupBar);
+    keyLayout->setContentsMargins(10, 6, 10, 6);
+    keyLayout->setSpacing(8);
+
+    QLabel *lblKeyTitle = new QLabel(tr("<b>🔑 Gemini API Key:</b>"), m_keySetupBar);
+    lblKeyTitle->setStyleSheet("color: #ce93d8; border: none;");
+    keyLayout->addWidget(lblKeyTitle);
+
+    m_editQuickApiKey = new QLineEdit(m_keySetupBar);
+    m_editQuickApiKey->setEchoMode(QLineEdit::Password);
+    m_editQuickApiKey->setPlaceholderText(tr("Paste Gemini API key (AIza...) or leave blank to use GEMINI_API_KEY env var"));
+    connect(m_editQuickApiKey, &QLineEdit::returnPressed, this, &AgentTab::onSaveQuickKeyClicked);
+    keyLayout->addWidget(m_editQuickApiKey, 1);
+
+    m_btnSaveQuickKey = new QPushButton(tr("💾 Activate Gemini Agent"), m_keySetupBar);
+    m_btnSaveQuickKey->setStyleSheet("background-color: #4a148c; border: 1px solid #aa00ff; color: #ffffff; font-weight: bold; padding: 4px 10px;");
+    connect(m_btnSaveQuickKey, &QPushButton::clicked, this, &AgentTab::onSaveQuickKeyClicked);
+    keyLayout->addWidget(m_btnSaveQuickKey);
+
+    m_btnTestQuickKey = new QPushButton(tr("⚡ Test"), m_keySetupBar);
+    connect(m_btnTestQuickKey, &QPushButton::clicked, this, &AgentTab::onTestQuickKeyClicked);
+    keyLayout->addWidget(m_btnTestQuickKey);
+
+    m_lblKeyStatus = new QLabel("", m_keySetupBar);
+    m_lblKeyStatus->setStyleSheet("color: #9e9fb0; font-size: 9pt; border: none;");
+    keyLayout->addWidget(m_lblKeyStatus);
+
+    rootLayout->addWidget(m_keySetupBar);
+
     // 2. Autonomous Playbooks Strip
     QFrame *playbookBar = new QFrame(this);
     playbookBar->setStyleSheet("QFrame { background-color: #181922; border: 1px solid #262836; border-radius: 6px; }");
@@ -164,27 +208,27 @@ void AgentTab::setupUi()
     addPlaybookBtn(
         tr("🔍 Full Card Recon"),
         tr("Check PM3 status, run HF & LF search, identify tag & vulnerabilities"),
-        "Run a full card reconnaissance: check Proxmark3 status, run `hf search` and `lf search` to identify whatever tag or card is on the antenna, report UID/ATQA/SAK/protocol details, highlight known security weaknesses, and recommend next commands.");
+        "Run a full card reconnaissance: check Proxmark3 status with `get_pm3_status`, run `hf search` and `lf search` to identify whatever tag or card is on the antenna, report UID/ATQA/SAK/protocol details, highlight known security weaknesses, and recommend next commands.");
 
     addPlaybookBtn(
         tr("📡 Antenna Health"),
         tr("Run hw status, hw version, and hw tune to inspect coil resonance"),
-        "Run a hardware and antenna health diagnostic using `hw status`, `hw version`, and `hw tune`. Report firmware info, LF/HF peak voltages, and whether either antenna appears detuned or loaded.");
+        "Run a hardware and antenna health diagnostic using `hw status`, `hw version`, and `hw tune`, plus `get_lf_config_state`. Report firmware info, LF/HF peak voltages, LF frequency settings, and whether either antenna appears detuned or loaded.");
 
     addPlaybookBtn(
         tr("💳 EMV Audit"),
-        tr("Switch to EMV tab, scan contactless smartcard, and summarize AIDs/data"),
-        "Switch the GUI to the EMV Smartcard tab, run `hf emv scan` to inspect any contactless payment card on the antenna, and summarize detected AIDs, card metadata, and safe next steps.");
+        tr("Inspect EMV Smartcard tab state, TLV tree, or run live contactless scan"),
+        "Check `get_emv_card_state` to inspect any loaded EMV card and its TLV tree. If no card is loaded and Proxmark3 is connected, run `emv_action` (`scan_live`) or `hf emv scan`, then summarize detected AIDs, masked card metadata, cryptogram fields, and safe next steps.");
 
     addPlaybookBtn(
         tr("🗝️ Mifare Audit"),
-        tr("Identify Mifare Classic chip, PRNG type, and guide key recovery"),
-        "Switch to the Mifare tab, run `hf mf info` (and `hf 14a info` if needed) to inspect the Mifare Classic card, determine its size and PRNG/backdoor status, and propose the best key recovery workflow.");
+        tr("Inspect Mifare tab keys/data, identify chip & PRNG, and guide key recovery"),
+        "Inspect the Mifare tab with `get_mifare_state`, switch to the Mifare tab, and if Proxmark3 is connected run `hf mf info` (and `hf 14a info` if needed). Report card size, UID, populated keys, PRNG/backdoor status, and propose the best key recovery workflow.");
 
     addPlaybookBtn(
         tr("🏷️ LF / T55xx Recon"),
-        tr("Scan 125 kHz LF tag and probe T5577 configuration"),
-        "Switch to the T55xx tab, run `lf search` and `lf t55xx detect` to identify any 125 kHz LF tag or T5577 chip on the antenna, and provide exact cloning or configuration commands.");
+        tr("Read LF/T55xx config, scan 125 kHz tag, and prepare T55xx clone fields"),
+        "Check `get_lf_config_state`, switch to the T55xx tab, and if connected run `lf search` and `lf t55xx detect`. If an EM410x ID is found, pre-fill it in the T55xx tab using `set_lf_t55xx_ui` (UI only) and provide exact cloning commands.");
 
     addPlaybookBtn(
         tr("📂 Inspect Dumps"),
@@ -377,6 +421,27 @@ void AgentTab::syncFromCopilot()
     m_comboPolicy->setEnabled(supportsAgent && m_copilot->agentMode());
     m_spinMaxSteps->setEnabled(supportsAgent && m_copilot->agentMode());
 
+    if (m_editQuickApiKey) {
+        m_editQuickApiKey->setText(m_copilot->apiKey());
+    }
+    bool hasKey = !m_copilot->resolvedApiKey().isEmpty();
+    bool hasEnvKey = !QString::fromUtf8(qgetenv("GEMINI_API_KEY")).trimmed().isEmpty();
+    if (m_lblKeyStatus) {
+        if (m_copilot->backendType() == GenAICopilot::BACKEND_GEMINI && hasKey) {
+            m_lblKeyStatus->setText(m_copilot->apiKey().isEmpty() && hasEnvKey
+                ? tr("✓ Using GEMINI_API_KEY env")
+                : tr("✓ Gemini Ready"));
+            m_lblKeyStatus->setStyleSheet("color: #00e676; font-size: 9pt; border: none;");
+        } else {
+            m_lblKeyStatus->setText(tr("Enter key to activate Gemini"));
+            m_lblKeyStatus->setStyleSheet("color: #ffab40; font-size: 9pt; border: none;");
+        }
+    }
+    if (m_keySetupBar) {
+        bool showSetup = (m_copilot->backendType() != GenAICopilot::BACKEND_GEMINI) || !hasKey;
+        m_keySetupBar->setVisible(showSetup);
+    }
+
     m_syncingConfig = false;
 }
 
@@ -400,6 +465,104 @@ void AgentTab::onQuickConfigChanged()
     if (m_settings) {
         m_copilot->saveSettings(m_settings);
     }
+}
+
+void AgentTab::onRefreshModelsClicked()
+{
+    if (!m_copilot) return;
+    m_btnRefreshModels->setEnabled(false);
+    m_btnRefreshModels->setText("...");
+    m_copilot->fetchAvailableModels();
+}
+
+void AgentTab::onAvailableModelsReady(const QStringList &models, const QString &error)
+{
+    m_btnRefreshModels->setEnabled(true);
+    m_btnRefreshModels->setText(tr("🔄"));
+
+    if (!error.isEmpty()) {
+        appendChatCard(tr("⚠️ Model Discovery"), "#ffab40", "#241d15", error.toHtmlEscaped());
+        return;
+    }
+
+    if (models.isEmpty()) {
+        appendChatCard(tr("ℹ️ Model Discovery"), "#40c4ff", "#15202b", tr("No compatible models returned by the endpoint."));
+        return;
+    }
+
+    m_syncingConfig = true;
+    QString current = m_comboModel->currentText().trimmed();
+    m_comboModel->clear();
+    m_comboModel->addItems(models);
+    int idx = m_comboModel->findText(current);
+    if (idx >= 0) {
+        m_comboModel->setCurrentIndex(idx);
+    } else if (!current.isEmpty()) {
+        m_comboModel->setEditText(current);
+    }
+    m_syncingConfig = false;
+
+    appendChatCard(
+        tr("✓ Live Models Loaded"),
+        "#00e676",
+        "#15241c",
+        tr("Discovered <b>%1</b> compatible models from the API.").arg(models.size()));
+}
+
+void AgentTab::onToggleKeyBarClicked()
+{
+    if (m_keySetupBar) {
+        m_keySetupBar->setVisible(!m_keySetupBar->isVisible());
+    }
+}
+
+void AgentTab::onSaveQuickKeyClicked()
+{
+    if (!m_copilot) return;
+    QString key = m_editQuickApiKey->text().trimmed();
+    m_copilot->setBackendType(GenAICopilot::BACKEND_GEMINI);
+    if (m_copilot->endpointUrl().isEmpty() || !m_copilot->endpointUrl().contains("googleapis.com")) {
+        m_copilot->setEndpointUrl(GenAICopilot::defaultEndpointFor(GenAICopilot::BACKEND_GEMINI));
+    }
+    QString currentModel = m_comboModel->currentText().trimmed();
+    if (currentModel.isEmpty() || !currentModel.startsWith("gemini")) {
+        m_copilot->setModelName(GenAICopilot::defaultModelFor(GenAICopilot::BACKEND_GEMINI));
+    } else {
+        m_copilot->setModelName(currentModel);
+    }
+    m_copilot->setApiKey(key);
+    m_copilot->setAgentMode(true);
+    if (m_settings) {
+        m_copilot->saveSettings(m_settings);
+    }
+    syncFromCopilot();
+
+    if (!m_copilot->resolvedApiKey().isEmpty()) {
+        appendChatCard(
+            tr("✓ Gemini Agent Activated"),
+            "#00e676",
+            "#15241c",
+            tr("Switched to <b>Google Gemini (Native Agentic API)</b> using model <code>%1</code>. Fetching live models...")
+                .arg(m_copilot->modelName().toHtmlEscaped()));
+        onRefreshModelsClicked();
+    } else {
+        appendChatCard(
+            tr("⚠️ Gemini API Key Empty"),
+            "#ffab40",
+            "#241d15",
+            tr("Paste your Gemini API key above or set the <code>GEMINI_API_KEY</code> environment variable."));
+    }
+}
+
+void AgentTab::onTestQuickKeyClicked()
+{
+    if (!m_copilot) return;
+    m_copilot->setBackendType(GenAICopilot::BACKEND_GEMINI);
+    if (m_copilot->endpointUrl().isEmpty() || !m_copilot->endpointUrl().contains("googleapis.com")) {
+        m_copilot->setEndpointUrl(GenAICopilot::defaultEndpointFor(GenAICopilot::BACKEND_GEMINI));
+    }
+    m_copilot->setApiKey(m_editQuickApiKey->text().trimmed());
+    m_copilot->testConnection();
 }
 
 void AgentTab::setPm3Connected(bool connected, const QString &info)
@@ -659,6 +822,30 @@ void AgentTab::onToolCallRequested(const QString &callId, const QString &toolNam
         targetSummary = arguments["filename"].toString();
     } else if (toolName == "list_workspace_files") {
         targetSummary = arguments["pattern"].toString("*");
+    } else if (toolName == "emv_action") {
+        QString act = arguments["action"].toString();
+        QString fn = arguments["filename"].toString();
+        targetSummary = fn.isEmpty() ? act : QString("%1 (%2)").arg(act, fn);
+    } else if (toolName == "set_mifare_key") {
+        QStringList parts;
+        if (arguments.contains("card_type")) parts << arguments["card_type"].toString();
+        if (arguments.contains("key")) {
+            int sec = arguments.contains("sector") ? arguments["sector"].toInt(-1) : -1;
+            parts << QString("%1 %2=%3")
+                .arg(sec < 0 ? "all" : QString("s%1").arg(sec))
+                .arg(arguments.contains("key_type") ? arguments["key_type"].toString() : "AB")
+                .arg(arguments["key"].toString());
+        }
+        if (arguments.contains("load_file")) parts << arguments["load_file"].toString();
+        targetSummary = parts.isEmpty() ? "—" : parts.join(", ");
+    } else if (toolName == "set_lf_t55xx_ui") {
+        QStringList parts;
+        if (arguments.contains("lf_freq_khz")) parts << QString("%1 kHz").arg(arguments["lf_freq_khz"].toDouble(), 0, 'f', 1);
+        if (arguments.contains("em410x_id")) parts << "EM410x:" + arguments["em410x_id"].toString();
+        if (arguments.contains("t55xx_chip")) parts << arguments["t55xx_chip"].toString();
+        targetSummary = parts.isEmpty() ? "—" : parts.join(", ");
+    } else if (toolName == "get_mifare_state" || toolName == "get_emv_card_state" || toolName == "get_lf_config_state") {
+        targetSummary = arguments.isEmpty() ? "inspect" : QString::fromUtf8(QJsonDocument(arguments).toJson(QJsonDocument::Compact));
     } else {
         targetSummary = QString::fromUtf8(QJsonDocument(arguments).toJson(QJsonDocument::Compact));
         if (targetSummary == "{}") targetSummary = "—";

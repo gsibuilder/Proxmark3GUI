@@ -1,4 +1,4 @@
-﻿#include "t55xxtab.h"
+#include "t55xxtab.h"
 #include "ui_t55xxtab.h"
 
 T55xxTab::T55xxTab(Util *addr, QWidget *parent) :
@@ -65,4 +65,29 @@ void T55xxTab::on_Clone_EM410xCloneButton_clicked()
 
     setGUIState(true);
 }
+
+QString T55xxTab::getEm410xId() const
+{
+    return ui->Clone_EM410xIDEdit->text().trimmed();
+}
+
+void T55xxTab::setEm410xId(const QString &id)
+{
+    ui->Clone_EM410xIDEdit->setText(id.trimmed().toUpper());
+}
+
+QString T55xxTab::getTargetChip() const
+{
+    return ui->Clone_T5555Button->isChecked() ? "t5555" : "t55x7";
+}
+
+void T55xxTab::setTargetChip(const QString &chip)
+{
+    if (chip.trimmed().toLower() == "t5555") {
+        ui->Clone_T5555Button->setChecked(true);
+    } else {
+        ui->Clone_T55x7Button->setChecked(true);
+    }
+}
+
 

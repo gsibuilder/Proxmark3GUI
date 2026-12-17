@@ -2767,14 +2767,22 @@ void MainWindow::onAgentTabApprovalDecided(const QString &callId, bool approved)
     m_pendingApprovalArgs = QJsonObject();
 
     if (!approved) {
-        QString cmd = args["command"].toString().trimmed();
-        refreshOutput(QString("[⚠️ Gemini Agent] Command denied by user: %1\n").arg(cmd));
+        QString label = (toolName == "run_pm3_command")
+            ? args["command"].toString().trimmed()
+            : QString("%1 (hardware apply)").arg(toolName);
+        refreshOutput(QString("[⚠️ Gemini Agent] Action denied by user: %1\n").arg(label));
         QJsonObject res;
         res["ok"] = false;
         res["approved"] = false;
-        res["command"] = cmd;
-        res["error"] = "User denied permission to execute this command.";
+        res["action"] = label;
+        res["error"] = "User denied permission to execute this hardware action.";
         genai->submitToolResult(callId, toolName, res);
+        return;
+    }
+
+    if (toolName == "set_lf_t55xx_ui") {
+        // Re-run with requiresApproval = false now that the user approved hardware apply
+        onAiToolCallRequested(callId, toolName, args, false);
         return;
     }
 
@@ -3122,6 +3130,279 @@ void MainWindow::onAiToolCallRequested(const QString &callId, const QString &too
         }
 
         executeApprovedPm3Command(callId, toolName, arguments);
+        return;
+    }
+
+    if (toolName == "get_mifare_state") {
+        bool includeBlocks = arguments["include_blocks"].toBool(false);
+        int sectorFilter = arguments.contains("sector") ? arguments["sector"].toInt(-1) : -1;
+        QJsonObject res = mifare ? mifare->exportAgentState(includeBlocks, sectorFilter) : QJsonObject{{"ok", false}, {"error", "Mifare module unavailable"}};
+        genai->submitToolResult(callId, toolName, res);
+        return;
+    }
+
+    if (toolName == "set_mifare_key") {
+        QJsonObject res;
+        if (!mifare) {
+            res["ok"] = false;
+            res["error"] = "Mifare module unavailable.";
+            genai->submitToolResult(callId, toolName, res);
+            return;
+        }
+
+        QStringList appliedActions;
+
+        if (arguments.contains("card_type")) {
+            QString ct = arguments["card_type"].toString().trimmed().toLower();
+            int typeId = -1;
+            if (ct == "mini" || ct == "0") typeId = 0;
+            else if (ct == "1k" || ct == "1") typeId = 1;
+            else if (ct == "2k" || ct == "2") typeId = 2;
+            else if (ct == "4k" || ct == "4") typeId = 4;
+
+            if (typeId != -1) {
+                if (MFCardTypeBtnGroup && MFCardTypeBtnGroup->button(typeId)) {
+                    MFCardTypeBtnGroup->blockSignals(true);
+                    MFCardTypeBtnGroup->button(typeId)->setChecked(true);
+                    MFCardTypeBtnGroup->blockSignals(false);
+                }
+                mifare->setCardType(typeId);
+                MF_widgetReset();
+                appliedActions << QString("card_type=%1").arg(mifare->getCardType().typeText);
+            }
+        }
+
+        if (arguments.contains("load_file") && !arguments["load_file"].toString().trimmed().isEmpty()) {
+            QString filename = arguments["load_file"].toString().trimmed();
+            QDir baseDir = (clientWorkingDir && clientWorkingDir->exists() && !clientWorkingDir->path().isEmpty())
+                ? *clientWorkingDir
+                : QDir::current();
+            QFileInfo fi(baseDir.filePath(filename));
+            QString canonicalBase = QFileInfo(baseDir.absolutePath()).canonicalFilePath();
+            QString canonicalTarget = fi.canonicalFilePath();
+            if (filename.contains("..") || QFileInfo(filename).isAbsolute() ||
+                !fi.exists() || !fi.isFile() || !canonicalTarget.startsWith(canonicalBase + "/")) {
+                res["ok"] = false;
+                res["error"] = QString("File not found in working directory: %1").arg(filename);
+                genai->submitToolResult(callId, toolName, res);
+                return;
+            }
+            bool loaded = mifare->data_loadKeyFile(canonicalTarget);
+            if (!loaded) {
+                loaded = mifare->data_loadDataFile(canonicalTarget);
+            }
+            if (!loaded) {
+                res["ok"] = false;
+                res["error"] = QString("Failed to parse Mifare key or dump file: %1").arg(filename);
+                genai->submitToolResult(callId, toolName, res);
+                return;
+            }
+            mifare->data_syncWithKeyWidget(true);
+            mifare->data_syncWithDataWidget(true);
+            appliedActions << QString("loaded=%1").arg(fi.fileName());
+        }
+
+        if (arguments.contains("key")) {
+            QString key = arguments["key"].toString().trimmed().toUpper();
+            if (!Mifare::data_isKeyValid(key)) {
+                res["ok"] = false;
+                res["error"] = QString("Invalid Mifare key '%1'. Expected 12 hexadecimal characters.").arg(key);
+                genai->submitToolResult(callId, toolName, res);
+                return;
+            }
+            int sector = arguments.contains("sector") ? arguments["sector"].toInt(-1) : -1;
+            QString kt = arguments.contains("key_type") ? arguments["key_type"].toString().trimmed().toUpper() : "AB";
+            int maxSec = mifare->getCardType().sector_size;
+
+            if (sector < 0) {
+                for (int s = 0; s < maxSec; ++s) {
+                    if (kt == "A" || kt == "AB") mifare->data_setKey(s, Mifare::KEY_A, key);
+                    if (kt == "B" || kt == "AB") mifare->data_setKey(s, Mifare::KEY_B, key);
+                }
+                mifare->data_syncWithKeyWidget(true);
+                appliedActions << QString("all_sectors_%1=%2").arg(kt, key);
+            } else if (sector < maxSec) {
+                if (kt == "A" || kt == "AB") {
+                    mifare->data_setKey(sector, Mifare::KEY_A, key);
+                    mifare->data_syncWithKeyWidget(false, sector, Mifare::KEY_A);
+                }
+                if (kt == "B" || kt == "AB") {
+                    mifare->data_setKey(sector, Mifare::KEY_B, key);
+                    mifare->data_syncWithKeyWidget(false, sector, Mifare::KEY_B);
+                }
+                appliedActions << QString("sector_%1_%2=%3").arg(sector).arg(kt, key);
+            } else {
+                res["ok"] = false;
+                res["error"] = QString("Sector %1 out of range for %2 (0-%3).").arg(sector).arg(mifare->getCardType().typeText).arg(maxSec - 1);
+                genai->submitToolResult(callId, toolName, res);
+                return;
+            }
+        }
+
+        res["ok"] = !appliedActions.isEmpty();
+        res["applied"] = appliedActions.join(", ");
+        if (appliedActions.isEmpty()) {
+            res["error"] = "No valid card_type, key, or load_file parameter provided.";
+        }
+        genai->submitToolResult(callId, toolName, res);
+        return;
+    }
+
+    if (toolName == "get_emv_card_state") {
+        bool includeTlv = arguments.contains("include_tlv") ? arguments["include_tlv"].toBool(true) : true;
+        QJsonObject res = emvTab ? emvTab->exportAgentState(includeTlv) : QJsonObject{{"ok", false}, {"error", "EMV tab unavailable"}};
+        genai->submitToolResult(callId, toolName, res);
+        return;
+    }
+
+    if (toolName == "emv_action") {
+        QJsonObject res;
+        if (!emvTab) {
+            res["ok"] = false;
+            res["error"] = "EMV tab unavailable.";
+            genai->submitToolResult(callId, toolName, res);
+            return;
+        }
+
+        QString action = arguments["action"].toString().trimmed().toLower();
+        ui->funcTab->setCurrentWidget(emvTab);
+
+        if (action == "load_dump") {
+            QString filename = arguments["filename"].toString().trimmed();
+            QDir baseDir = (clientWorkingDir && clientWorkingDir->exists() && !clientWorkingDir->path().isEmpty())
+                ? *clientWorkingDir
+                : QDir::current();
+            QFileInfo fi(baseDir.filePath(filename));
+            QString canonicalBase = QFileInfo(baseDir.absolutePath()).canonicalFilePath();
+            QString canonicalTarget = fi.canonicalFilePath();
+            if (filename.isEmpty() || filename.contains("..") || QFileInfo(filename).isAbsolute() ||
+                !fi.exists() || !fi.isFile() || !canonicalTarget.startsWith(canonicalBase + "/")) {
+                res["ok"] = false;
+                res["error"] = QString("EMV dump file not found in working directory: %1").arg(filename);
+                genai->submitToolResult(callId, toolName, res);
+                return;
+            }
+            emvTab->loadDumpFile(canonicalTarget);
+            res = emvTab->exportAgentState(true);
+            res["action"] = "load_dump";
+            genai->submitToolResult(callId, toolName, res);
+            return;
+        }
+
+        if (!pm3state) {
+            res["ok"] = false;
+            res["connected"] = false;
+            res["error"] = "Proxmark3 client is not connected. Connect hardware before running live EMV actions.";
+            genai->submitToolResult(callId, toolName, res);
+            return;
+        }
+
+        if (action == "scan_live") {
+            emvTab->onScanLiveClicked();
+            res["ok"] = true;
+            res["action"] = "scan_live";
+            res["note"] = "Triggered live EMV scan in EMV Smartcard tab. Use get_console_output or get_emv_card_state to inspect results.";
+        } else if (action == "search_applets") {
+            emvTab->onSearchAppletsClicked();
+            res["ok"] = true;
+            res["action"] = "search_applets";
+            res["note"] = "Triggered EMV applet search in EMV Smartcard tab.";
+        } else if (action == "card_info") {
+            emvTab->onCardInfoClicked();
+            res["ok"] = true;
+            res["action"] = "card_info";
+            res["note"] = "Triggered ISO14443-A/EMV card info check in EMV Smartcard tab.";
+        } else {
+            res["ok"] = false;
+            res["error"] = QString("Unknown EMV action '%1'. Expected scan_live, search_applets, card_info, or load_dump.").arg(action);
+        }
+        genai->submitToolResult(callId, toolName, res);
+        return;
+    }
+
+    if (toolName == "get_lf_config_state") {
+        QJsonObject res;
+        res["ok"] = true;
+        if (lf) {
+            LF::LFConfig cfg = lf->getCurrentConfig();
+            QJsonObject lfObj;
+            lfObj["divisor"] = static_cast<int>(cfg.divisor);
+            lfObj["frequency_khz"] = static_cast<double>(LF::divisor2Freq(cfg.divisor));
+            lfObj["bits_per_sample"] = static_cast<int>(cfg.bitsPerSample);
+            lfObj["decimation"] = static_cast<int>(cfg.decimation);
+            lfObj["averaging"] = cfg.averaging;
+            lfObj["trigger_threshold"] = static_cast<int>(cfg.triggerThreshold);
+            lfObj["samples_to_skip"] = static_cast<int>(cfg.samplesToSkip);
+            res["lf_config"] = lfObj;
+        }
+        if (t55xxTab) {
+            QJsonObject t55Obj;
+            t55Obj["em410x_id"] = t55xxTab->getEm410xId();
+            t55Obj["target_chip"] = t55xxTab->getTargetChip();
+            res["t55xx"] = t55Obj;
+        }
+        genai->submitToolResult(callId, toolName, res);
+        return;
+    }
+
+    if (toolName == "set_lf_t55xx_ui") {
+        bool applyHw = arguments["apply_to_hardware"].toBool(false);
+        if (applyHw && requiresApproval && agentTab) {
+            m_pendingApprovalCallId = callId;
+            m_pendingApprovalToolName = toolName;
+            m_pendingApprovalArgs = arguments;
+            QJsonObject displayArgs = arguments;
+            displayArgs["command"] = QString("lf config (freq=%1 kHz)").arg(arguments["lf_freq_khz"].toDouble(125.0), 0, 'f', 2);
+            ui->funcTab->setCurrentWidget(agentTab);
+            agentTab->requestToolApproval(callId, toolName, displayArgs);
+            return;
+        }
+
+        QJsonObject res;
+        QStringList changes;
+
+        if (arguments.contains("lf_freq_khz") && lf) {
+            double freqKhz = arguments["lf_freq_khz"].toDouble(125.0);
+            uint8_t divisor = LF::freq2Divisor(static_cast<float>(freqKhz));
+            ui->LF_LFConf_freqDivisorBox->setValue(static_cast<int>(divisor));
+            changes << QString("lf_freq=%1 kHz (divisor=%2)").arg(LF::divisor2Freq(divisor), 0, 'f', 2).arg(divisor);
+            if (applyHw) {
+                if (pm3state) {
+                    LF::LFConfig cfg = lf->getCurrentConfig();
+                    cfg.divisor = divisor;
+                    lf->setLFConfig(cfg);
+                    changes << "applied_to_hardware";
+                } else {
+                    res["warning"] = "Proxmark3 disconnected; updated LF tab UI only.";
+                }
+            }
+        }
+
+        if (arguments.contains("em410x_id") && t55xxTab) {
+            QString emId = arguments["em410x_id"].toString().trimmed().toUpper();
+            static QRegularExpression emHexRegex("^[0-9A-F]{10}$");
+            if (!emHexRegex.match(emId).hasMatch()) {
+                res["ok"] = false;
+                res["error"] = QString("Invalid EM410x ID '%1'. Expected 10 hexadecimal characters.").arg(emId);
+                genai->submitToolResult(callId, toolName, res);
+                return;
+            }
+            t55xxTab->setEm410xId(emId);
+            changes << QString("t55xx_em410x_id=%1").arg(emId);
+        }
+
+        if (arguments.contains("t55xx_chip") && t55xxTab) {
+            QString chip = arguments["t55xx_chip"].toString().trimmed().toLower();
+            t55xxTab->setTargetChip(chip);
+            changes << QString("t55xx_chip=%1").arg(t55xxTab->getTargetChip());
+        }
+
+        res["ok"] = !changes.isEmpty();
+        res["updated"] = changes.join(", ");
+        if (changes.isEmpty()) {
+            res["error"] = "Provide at least one of lf_freq_khz, em410x_id, or t55xx_chip.";
+        }
+        genai->submitToolResult(callId, toolName, res);
         return;
     }
 

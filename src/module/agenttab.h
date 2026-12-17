@@ -49,6 +49,7 @@ public slots:
     void onErrorOccurred(const QString &error);
     void onToolCallRequested(const QString &callId, const QString &toolName, const QJsonObject &arguments, bool requiresApproval);
     void onToolResultSubmitted(const QString &callId, const QString &toolName, const QJsonObject &result);
+    void onAvailableModelsReady(const QStringList &models, const QString &error);
 
 private slots:
     void onSendClicked();
@@ -60,6 +61,10 @@ private slots:
     void onCopySuggestedClicked();
     void onTraceSelectionChanged();
     void onQuickConfigChanged();
+    void onRefreshModelsClicked();
+    void onToggleKeyBarClicked();
+    void onSaveQuickKeyClicked();
+    void onTestQuickKeyClicked();
 
 private:
     struct TraceEntry {
@@ -91,12 +96,21 @@ private:
     QLabel *m_lblStatusPill;
     QLabel *m_lblPm3Badge;
     QComboBox *m_comboModel;
+    QPushButton *m_btnRefreshModels;
+    QPushButton *m_btnKeyToggle;
     QCheckBox *m_chkAgentMode;
     QComboBox *m_comboPolicy;
     QSpinBox *m_spinMaxSteps;
     QPushButton *m_btnStop;
     QPushButton *m_btnClear;
     QPushButton *m_btnExport;
+
+    // In-tab Gemini API key quick-setup bar
+    QFrame *m_keySetupBar;
+    QLineEdit *m_editQuickApiKey;
+    QPushButton *m_btnSaveQuickKey;
+    QPushButton *m_btnTestQuickKey;
+    QLabel *m_lblKeyStatus;
 
     // Inline approval banner
     QFrame *m_approvalBanner;

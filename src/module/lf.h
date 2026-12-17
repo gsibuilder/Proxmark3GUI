@@ -1,4 +1,4 @@
-﻿#ifndef LF_H
+#ifndef LF_H
 #define LF_H
 
 #include <QObject>
@@ -43,6 +43,7 @@ public:
     static uint8_t freq2Divisor(float freq);
 
     void setConfigMap(const QVariantMap &configMap);
+    LFConfig getCurrentConfig() const { return currLFConfig; }
 private:
     QWidget* parent;
     Ui::MainWindow *ui;

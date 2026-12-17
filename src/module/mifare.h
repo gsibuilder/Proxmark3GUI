@@ -1,4 +1,4 @@
-﻿#ifndef MIFARE_H
+#ifndef MIFARE_H
 #define MIFARE_H
 
 #include "common/util.h"
@@ -12,6 +12,7 @@
 #include <QRegularExpression>
 #include <QMessageBox>
 #include <QJsonObject>
+#include <QJsonArray>
 class Mifare : public QObject
 {
     Q_OBJECT
@@ -116,6 +117,7 @@ public:
     quint16 getTrailerBlockId(quint8 sectorId, qint8 cardTypeId = -1); // -1: use current cardtype
     void setConfigMap(const QVariantMap& configMap);
     QString getTraceSavePath();
+    QJsonObject exportAgentState(bool includeBlocks = false, int sectorFilter = -1) const;
 public slots:
 signals:
 

@@ -1820,3 +1820,58 @@ void EMVTab::onTapAndChargeGatewayClicked()
         reply->deleteLater();
     });
 }
+
+QJsonObject EMVTab::exportAgentState(bool includeTlv) const
+{
+    QJsonObject state;
+    state["ok"] = true;
+    bool loaded = !rawPan.isEmpty() || !currentUid.isEmpty() || !currentAid.isEmpty() || !currentFilePath.isEmpty();
+    state["loaded"] = loaded;
+    state["brand"] = labelCardBrandBadge ? labelCardBrandBadge->text() : QString();
+    state["card_type"] = labelCardType ? labelCardType->text() : QString();
+
+    // Always return masked PAN for privacy/safety (first 6 + last 4)
+    QString maskedPan;
+    if (rawPan.length() >= 10) {
+        maskedPan = rawPan.left(6) + QString(rawPan.length() - 10, '*') + rawPan.right(4);
+    } else if (!rawPan.isEmpty()) {
+        maskedPan = QString(rawPan.length(), '*');
+    }
+    state["masked_pan"] = maskedPan;
+    state["cardholder"] = cardholderName;
+    state["expiry"] = expiryDate;
+    state["service_code"] = serviceCode;
+    state["uid"] = currentUid;
+    state["aid"] = currentAid;
+    state["mode"] = currentMode;
+    state["arqc"] = currentArqc;
+    state["atc"] = currentAtc;
+    state["cid"] = currentCid;
+    state["iad"] = currentIad;
+    state["file_path"] = currentFilePath;
+
+    if (includeTlv && treeTlv) {
+        QJsonArray tlvArr;
+        int count = 0;
+        std::function<void(QTreeWidgetItem*, int)> walk = [&](QTreeWidgetItem *item, int depth) {
+            if (!item || count >= 80) return;
+            QJsonObject t;
+            t["tag"] = item->text(0);
+            t["name"] = item->text(1);
+            t["value"] = item->text(2);
+            t["depth"] = depth;
+            tlvArr.append(t);
+            count++;
+            for (int c = 0; c < item->childCount(); ++c) {
+                walk(item->child(c), depth + 1);
+            }
+        };
+        for (int i = 0; i < treeTlv->topLevelItemCount(); ++i) {
+            walk(treeTlv->topLevelItem(i), 0);
+        }
+        state["tlv_entries"] = tlvArr;
+    }
+
+    return state;
+}
+

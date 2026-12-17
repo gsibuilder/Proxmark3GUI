@@ -35,6 +35,7 @@ public:
     ~EMVTab();
 
     void loadDumpFile(const QString &filePath);
+    QJsonObject exportAgentState(bool includeTlv = true) const;
 
 public slots:
     void onAutoPullClicked();

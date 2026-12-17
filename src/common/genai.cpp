@@ -181,8 +181,15 @@ bool GenAICopilot::isWriteOrRiskyCommand(const QString &command)
 
 bool GenAICopilot::shouldRequireApproval(const QString &toolName, const QJsonObject &args) const
 {
+    if (toolName == "set_lf_t55xx_ui") {
+        if (!args["apply_to_hardware"].toBool(false)) {
+            return false;
+        }
+        return m_approvalPolicy != APPROVAL_AUTO_ALL;
+    }
+
     if (toolName != "run_pm3_command") {
-        // Inspection / navigation tools are non-destructive
+        // Inspection / navigation / GUI-table helper tools are non-destructive
         return false;
     }
 
@@ -377,6 +384,19 @@ QUrl GenAICopilot::buildGeminiUrl() const
     return QUrl(QString("%1/models/%2:generateContent").arg(base, model));
 }
 
+QUrl GenAICopilot::buildGeminiModelsUrl() const
+{
+    QString base = m_endpoint.trimmed().isEmpty() ? defaultEndpointFor(BACKEND_GEMINI) : m_endpoint.trimmed();
+    int modelsPos = base.indexOf("/models");
+    if (modelsPos != -1) {
+        base = base.left(modelsPos);
+    }
+    while (base.endsWith('/')) {
+        base.chop(1);
+    }
+    return QUrl(QString("%1/models").arg(base));
+}
+
 QString GenAICopilot::buildAgentSystemPrompt() const
 {
     if (!m_agentMode) {
@@ -385,20 +405,23 @@ QString GenAICopilot::buildAgentSystemPrompt() const
     }
 
     return "You are an autonomous agentic Proxmark3 & RFID/NFC/EMV security researcher embedded inside Proxmark3GUI.\n"
-           "You have direct tool access to the Proxmark3 hardware client and GUI:\n"
-           "- `get_pm3_status`: Check whether Proxmark3 is connected, active client firmware (Official vs Iceman/RRG), and serial ports.\n"
+           "You have direct tool access to the Proxmark3 hardware client and every GUI module:\n"
+           "- `get_pm3_status`: Check whether Proxmark3 is connected, active client firmware (Official vs Iceman/RRG), working directory, active tab, and serial ports.\n"
            "- `run_pm3_command`: Execute a Proxmark3 CLI command and observe its real terminal output.\n"
            "- `get_console_output`: Read recent console logs if you need more context.\n"
-           "- `switch_gui_tab`: Navigate the user to a relevant Proxmark3GUI tab (EMV Smartcard, Mifare, LF, T55xx, Hardware, Settings).\n"
-           "- `list_workspace_files`: List dump/key/trace files in the PM3 working directory.\n"
-           "- `read_dump_file_info`: Inspect a dump/key/trace file's metadata and hex/text preview.\n\n"
+           "- `switch_gui_tab`: Navigate the user to a relevant Proxmark3GUI tab (EMV Smartcard, AI Agent, Mifare, LF, T55xx, Hardware, Settings).\n"
+           "- `list_workspace_files` / `read_dump_file_info`: List and inspect dump/key/trace files in the PM3 working directory.\n"
+           "- `get_mifare_state`: Inspect the Mifare tab's card type, UID, loaded sector keys (Key A/B), and populated data blocks.\n"
+           "- `set_mifare_key`: Populate verified 12-hex Mifare keys, change Mifare card type, or load a dump/key file into the Mifare tab.\n"
+           "- `get_emv_card_state`: Inspect the EMV Smartcard tab's parsed card metadata (brand, masked PAN, expiry, UID, AID, ARQC/ATC/CID) and TLV tree.\n"
+           "- `emv_action`: Trigger EMV tab actions (`scan_live`, `search_applets`, `card_info`, `load_dump`) to refresh the EMV visual card & TLV parser.\n"
+           "- `get_lf_config_state`: Read LF tab frequency/divisor/sampling configuration and T55xx tab EM410x ID/chip selection.\n"
+           "- `set_lf_t55xx_ui`: Configure LF target frequency (kHz) or pre-fill an EM410x ID & target chip (T55x7/T5555) in the T55xx tab.\n\n"
            "Agentic Operating Rules:\n"
-           "1. Plan and act iteratively: when the user asks you to scan, identify, diagnose, tune, inspect, or perform a workflow, "
-           "proactively invoke tools (e.g. `get_pm3_status`, `run_pm3_command` with `hf search`, `lf search`, `hw tune`, `hf emv scan`, `lf t55xx detect`) "
-           "and inspect real output before choosing the next step.\n"
-           "2. Never fabricate or hallucinate Proxmark3 output. Only report card UIDs, SAK, ATQA, voltages, PANs, or keys actually observed from tool results or console context.\n"
-           "3. Prefer safe read-only discovery commands first. Write/clone/wipe/attack commands may prompt the user for confirmation; always provide a clear `reason`.\n"
-           "4. If Proxmark3 is disconnected or the user declines a command, gracefully stop trying hardware commands and provide clear instructions with `pm3> <command>` lines.\n"
+           "1. Plan and act iteratively: proactively call discovery & module inspection tools before proposing or running follow-up actions.\n"
+           "2. Never fabricate or hallucinate Proxmark3 output or card data. Report only values observed from tool results or console context.\n"
+           "3. Prefer safe read-only discovery commands first. Write/clone/wipe/attack commands prompt the user inline for approval; always provide a clear `reason`.\n"
+           "4. If Proxmark3 is disconnected or the user declines a command, gracefully adapt and provide exact `pm3> <command>` lines.\n"
            "5. Keep your final response concise, structured, and actionable. Format any follow-up manual commands on lines starting with `pm3> <command>`.";
 }
 
@@ -527,6 +550,152 @@ QJsonArray GenAICopilot::buildGeminiToolDeclarations() const
         QJsonArray req;
         req.append("filename");
         params["required"] = req;
+        fn["parameters"] = params;
+        decls.append(fn);
+    }
+
+    // 7. get_mifare_state
+    {
+        QJsonObject fn;
+        fn["name"] = "get_mifare_state";
+        fn["description"] = "Inspect the Mifare Classic tab's current card type (Mini/1K/2K/4K), UID from Block 0, populated sector keys (Key A/B), and populated data blocks.";
+
+        QJsonObject params;
+        params["type"] = "OBJECT";
+        QJsonObject props;
+        QJsonObject pIncludeBlocks;
+        pIncludeBlocks["type"] = "BOOLEAN";
+        pIncludeBlocks["description"] = "If true, include populated block hex values (default false to keep response compact).";
+        props["include_blocks"] = pIncludeBlocks;
+        QJsonObject pSector;
+        pSector["type"] = "INTEGER";
+        pSector["description"] = "Optional single sector index (0-39) to inspect in detail.";
+        props["sector"] = pSector;
+        params["properties"] = props;
+        fn["parameters"] = params;
+        decls.append(fn);
+    }
+
+    // 8. set_mifare_key
+    {
+        QJsonObject fn;
+        fn["name"] = "set_mifare_key";
+        fn["description"] = "Populate a Mifare Classic key (12 hex characters) into the Mifare tab's Key table, optionally switch Mifare card type, or load a dump/key file from the PM3 working directory.";
+
+        QJsonObject params;
+        params["type"] = "OBJECT";
+        QJsonObject props;
+        QJsonObject pSector;
+        pSector["type"] = "INTEGER";
+        pSector["description"] = "Sector number (0-39), or -1 to fill all sectors with the provided key.";
+        props["sector"] = pSector;
+        QJsonObject pKeyType;
+        pKeyType["type"] = "STRING";
+        pKeyType["description"] = "Key type: 'A', 'B', or 'AB' (both).";
+        props["key_type"] = pKeyType;
+        QJsonObject pKey;
+        pKey["type"] = "STRING";
+        pKey["description"] = "12-character hexadecimal Mifare key (e.g. 'FFFFFFFFFFFF').";
+        props["key"] = pKey;
+        QJsonObject pCardType;
+        pCardType["type"] = "STRING";
+        pCardType["description"] = "Optional card type to select: 'mini', '1k', '2k', or '4k'.";
+        props["card_type"] = pCardType;
+        QJsonObject pLoadFile;
+        pLoadFile["type"] = "STRING";
+        pLoadFile["description"] = "Optional relative dump or key filename in the working directory to load into the Mifare tab.";
+        props["load_file"] = pLoadFile;
+        params["properties"] = props;
+        fn["parameters"] = params;
+        decls.append(fn);
+    }
+
+    // 9. get_emv_card_state
+    {
+        QJsonObject fn;
+        fn["name"] = "get_emv_card_state";
+        fn["description"] = "Read the EMV Smartcard tab's currently loaded or scanned card metadata (brand, masked PAN, expiry, service code, UID, AID, mode, ARQC, ATC, CID, IAD) and parsed TLV entries.";
+
+        QJsonObject params;
+        params["type"] = "OBJECT";
+        QJsonObject props;
+        QJsonObject pTlv;
+        pTlv["type"] = "BOOLEAN";
+        pTlv["description"] = "If true, include parsed TLV tree rows (up to 80 tags, default true).";
+        props["include_tlv"] = pTlv;
+        params["properties"] = props;
+        fn["parameters"] = params;
+        decls.append(fn);
+    }
+
+    // 10. emv_action
+    {
+        QJsonObject fn;
+        fn["name"] = "emv_action";
+        fn["description"] = "Trigger a safe EMV Smartcard tab inspection action and switch to the EMV tab.";
+
+        QJsonObject params;
+        params["type"] = "OBJECT";
+        QJsonObject props;
+        QJsonObject pAct;
+        pAct["type"] = "STRING";
+        pAct["description"] = "Action to run: 'scan_live', 'search_applets', 'card_info', or 'load_dump'.";
+        props["action"] = pAct;
+        QJsonObject pFile;
+        pFile["type"] = "STRING";
+        pFile["description"] = "Relative JSON/dump filename in working directory when action is 'load_dump'.";
+        props["filename"] = pFile;
+        params["properties"] = props;
+        QJsonArray req;
+        req.append("action");
+        params["required"] = req;
+        fn["parameters"] = params;
+        decls.append(fn);
+    }
+
+    // 11. get_lf_config_state
+    {
+        QJsonObject fn;
+        fn["name"] = "get_lf_config_state";
+        fn["description"] = "Read the LF tab's current sampling/frequency configuration (divisor, frequency kHz, bits per sample, decimation, averaging, threshold, skip) and T55xx tab's EM410x ID & chip target.";
+
+        QJsonObject params;
+        params["type"] = "OBJECT";
+        params["properties"] = QJsonObject();
+        fn["parameters"] = params;
+        decls.append(fn);
+    }
+
+    // 12. set_lf_t55xx_ui
+    {
+        QJsonObject fn;
+        fn["name"] = "set_lf_t55xx_ui";
+        fn["description"] = "Update LF frequency in the LF tab or pre-fill an EM410x ID and target chip (T55x7/T5555) in the T55xx tab. Optionally apply LF config to hardware (prompts for approval).";
+
+        QJsonObject params;
+        params["type"] = "OBJECT";
+        QJsonObject props;
+        QJsonObject pFreq;
+        pFreq["type"] = "NUMBER";
+        pFreq["description"] = "Optional LF frequency in kHz (e.g. 125 or 134.2) to configure in the LF tab.";
+        props["lf_freq_khz"] = pFreq;
+        QJsonObject pApplyHw;
+        pApplyHw["type"] = "BOOLEAN";
+        pApplyHw["description"] = "If true and lf_freq_khz is set, also push LF config to Proxmark3 hardware (requires approval). Default false.";
+        props["apply_to_hardware"] = pApplyHw;
+        QJsonObject pEmId;
+        pEmId["type"] = "STRING";
+        pEmId["description"] = "Optional 10-hex-character EM410x ID to populate in the T55xx tab clone field.";
+        props["em410x_id"] = pEmId;
+        QJsonObject pChip;
+        pChip["type"] = "STRING";
+        pChip["description"] = "Optional T55xx target chip radio button: 't55x7' or 't5555'.";
+        props["t55xx_chip"] = pChip;
+        QJsonObject pReason;
+        pReason["type"] = "STRING";
+        pReason["description"] = "Optional explanation shown if hardware apply approval is requested.";
+        props["reason"] = pReason;
+        params["properties"] = props;
         fn["parameters"] = params;
         decls.append(fn);
     }
@@ -772,15 +941,146 @@ QString GenAICopilot::extractApiErrorMessage(const QByteArray &rawData, const QS
     return fallback;
 }
 
+void GenAICopilot::fetchAvailableModels()
+{
+    if (m_backend == BACKEND_BUILTIN) {
+        emit availableModelsReady(QStringList() << "builtin-rfid-expert", QString());
+        return;
+    }
+
+    if (m_backend == BACKEND_GEMINI) {
+        QString key = resolvedApiKey();
+        if (key.isEmpty()) {
+            emit availableModelsReady(QStringList(), tr("Set a Gemini API key or export GEMINI_API_KEY to fetch live Gemini models."));
+            return;
+        }
+        QUrl url = buildGeminiModelsUrl();
+        QNetworkRequest req(url);
+        req.setRawHeader("x-goog-api-key", key.toUtf8());
+        QNetworkReply *r = m_netManager->get(req);
+        r->setProperty("genai_req_type", "models");
+        r->setProperty("genai_backend", static_cast<int>(BACKEND_GEMINI));
+        return;
+    }
+
+    if (m_backend == BACKEND_OLLAMA) {
+        QUrl url(m_endpoint.isEmpty() ? defaultEndpointFor(BACKEND_OLLAMA) : m_endpoint);
+        url.setPath("/api/tags");
+        QNetworkRequest req(url);
+        QNetworkReply *r = m_netManager->get(req);
+        r->setProperty("genai_req_type", "models");
+        r->setProperty("genai_backend", static_cast<int>(BACKEND_OLLAMA));
+        return;
+    }
+
+    if (m_backend == BACKEND_OPENAI) {
+        QUrl url(m_endpoint.isEmpty() ? defaultEndpointFor(BACKEND_OPENAI) : m_endpoint);
+        QString path = url.path();
+        int idx = path.indexOf("/chat/completions");
+        if (idx != -1) {
+            url.setPath(path.left(idx) + "/models");
+        } else {
+            url.setPath("/v1/models");
+        }
+        QNetworkRequest req(url);
+        if (!m_apiKey.isEmpty()) {
+            req.setRawHeader("Authorization", QString("Bearer " + m_apiKey).toUtf8());
+        }
+        QNetworkReply *r = m_netManager->get(req);
+        r->setProperty("genai_req_type", "models");
+        r->setProperty("genai_backend", static_cast<int>(BACKEND_OPENAI));
+    }
+}
+
+void GenAICopilot::handleModelsReply(QNetworkReply *reply, const QByteArray &rawData)
+{
+    if (reply->error() != QNetworkReply::NoError) {
+        QString detail = extractApiErrorMessage(rawData, reply->errorString());
+        emit availableModelsReady(QStringList(), detail);
+        return;
+    }
+
+    QJsonDocument doc = QJsonDocument::fromJson(rawData);
+    if (!doc.isObject()) {
+        emit availableModelsReady(QStringList(), tr("Invalid JSON returned by models endpoint."));
+        return;
+    }
+
+    BackendType backend = static_cast<BackendType>(reply->property("genai_backend").toInt());
+    QStringList preferred;
+    QStringList others;
+
+    if (backend == BACKEND_GEMINI) {
+        QJsonArray arr = doc.object()["models"].toArray();
+        for (const QJsonValue &v : arr) {
+            QJsonObject obj = v.toObject();
+            QJsonArray methods = obj["supportedGenerationMethods"].toArray();
+            bool supportsGen = false;
+            for (const QJsonValue &m : methods) {
+                if (m.toString() == "generateContent") {
+                    supportsGen = true;
+                    break;
+                }
+            }
+            if (!supportsGen) continue;
+
+            QString name = obj["name"].toString();
+            if (name.startsWith("models/")) {
+                name = name.mid(7);
+            }
+            if (name.isEmpty()) continue;
+
+            if (name.startsWith("gemini-2.5") || name.startsWith("gemini-2.0")) {
+                if (!preferred.contains(name)) preferred.append(name);
+            } else if (name.startsWith("gemini-")) {
+                if (!others.contains(name)) others.append(name);
+            }
+        }
+        preferred.sort();
+        others.sort();
+        emit availableModelsReady(preferred + others, QString());
+        return;
+    }
+
+    if (backend == BACKEND_OLLAMA) {
+        QJsonArray arr = doc.object()["models"].toArray();
+        for (const QJsonValue &v : arr) {
+            QString name = v.toObject()["name"].toString();
+            if (!name.isEmpty() && !others.contains(name)) {
+                others.append(name);
+            }
+        }
+        others.sort();
+        emit availableModelsReady(others, QString());
+        return;
+    }
+
+    // BACKEND_OPENAI
+    QJsonArray arr = doc.object()["data"].toArray();
+    for (const QJsonValue &v : arr) {
+        QString id = v.toObject()["id"].toString();
+        if (!id.isEmpty() && !others.contains(id)) {
+            others.append(id);
+        }
+    }
+    others.sort();
+    emit availableModelsReady(others, QString());
+}
+
 void GenAICopilot::onNetworkReply(QNetworkReply *reply)
 {
     reply->deleteLater();
+    QByteArray rawData = reply->readAll();
+
+    if (reply->property("genai_req_type").toString() == "models") {
+        handleModelsReply(reply, rawData);
+        return;
+    }
+
     if (reply == m_activeReply) {
         m_activeReply = nullptr;
     }
     m_requestTimer->stop();
-
-    QByteArray rawData = reply->readAll();
 
     if (m_isTestingConnection) {
         m_isTestingConnection = false;
